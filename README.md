@@ -70,7 +70,7 @@ The first live [#503 run](https://github.com/kylirh/dark-war/commit/5ae7bfef) to
 
 ## Verification and recovery
 
-The Dark War check sequence is `npm ci`, `npm run type-check`, `npm test`, `npm run build:ts`, `npm run build:web` and `git diff --check`. Each step has a ten-minute timeout. The runner uses a temporary Git index to include nonignored new files. A changed source tree invalidates the previous check result. Status reports `recheck` until you verify it again.
+The Dark War check sequence is `npm ci`, `npm run type-check`, `npm test`, `npm run build:ts`, `npm run build:web` and `git diff --check`. Each step has a ten-minute timeout. During manual iteration, `./factory.mts check ID --skip-install` skips `npm ci` when `node_modules` already exists and `package-lock.json` is unchanged since the last full check; queued runs always run `npm ci`. The runner uses a temporary Git index to include nonignored new files. A changed source tree invalidates the previous check result. Status reports `recheck` until you verify it again.
 
 - `ready-for-inspection` means automated checks passed. Playtest relevant scenarios, inspect the diff and confirm the checked tree in `job.json` matches the intended commit before integrating.
 - `review-required` means a human should inspect the sensitive patch and any independent review findings.

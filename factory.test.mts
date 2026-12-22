@@ -23,8 +23,10 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
   const git = (...a: string[]) =>
     execFileSync("git", a, { cwd: repo, encoding: "utf8" }).trim();
   git("init", "-q");
+  writeFileSync(join(repo, ".gitignore"), "node_modules/\n");
   writeFileSync(join(repo, "note"), "pinned\n");
-  git("add", "note");
+  writeFileSync(join(repo, "package-lock.json"), '{"lockfileVersion":3}\n');
+  git("add", ".gitignore", "note", "package-lock.json");
   git(
     "-c",
     "user.name=Test",
@@ -42,7 +44,7 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
     });
   bin(
     "npm",
-    'echo "$*" >> ../calls; if [ -f ../fail ] && [ "$1" = test ]; then exit 2; fi',
+    'echo "$*" >> ../calls; if [ "$1" = ci ]; then mkdir -p node_modules && touch node_modules/.stamp; fi; if [ -f ../fail ] && [ "$1" = test ]; then exit 2; fi',
   );
   bin(
     "codex",
@@ -77,12 +79,30 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
     readFileSync(join(job, "calls.jsonl"), "utf8").trim().split("\n").length,
     2,
   );
+  assert.match(
+    cli("check", "job", "--skip-install").stderr,
+    /without node_modules/,
+  );
   writeFileSync(join(job, "fail"), "");
   assert.notEqual(cli("check", "job").status, 0);
   assert.doesNotMatch(readFileSync(join(job, "calls"), "utf8"), /build/);
   rmSync(join(job, "fail"));
+  assert.notEqual(cli("check", "job", "--bogus").status, 0);
+  assert.notEqual(cli("check", "job", "--skip-install").status, 0);
   assert.equal(cli("check", "job").status, 0);
   assert.match(cli("status").stdout, /checks-passed/);
+  writeFileSync(join(job, "calls"), "");
+  assert.equal(cli("check", "job", "--skip-install").status, 0);
+  assert.doesNotMatch(readFileSync(join(job, "calls"), "utf8"), /^ci$/m);
+  assert.match(readFileSync(join(job, "calls"), "utf8"), /^test$/m);
+  writeFileSync(
+    join(job, "work/package-lock.json"),
+    '{"lockfileVersion":3,"changed":true}\n',
+  );
+  assert.match(
+    cli("check", "job", "--skip-install").stderr,
+    /package-lock\.json changed/,
+  );
   writeFileSync(join(job, "work/new.ts"), "new");
   assert.match(cli("status").stdout, /recheck/);
   assert.match(cli("review", "job").stdout, /new.ts/);

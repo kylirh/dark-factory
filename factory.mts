@@ -2,6 +2,7 @@
 /** Local jobs for trusted repositories. No daemon, push, merge, or automatic model calls. */
 import { issue, approve, next, executeJob } from "./queue.mts";
 import { agent } from "./agents.mts";
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdirSync,
@@ -18,7 +19,7 @@ import { resolve, join } from "node:path";
 const root = join(import.meta.dirname, "runs");
 const [command, operand, ...args] = process.argv.slice(2);
 const usage =
-  "factory issue ID REPO NUMBER SCOPE | approve ID FILE... [--fix] [--review | --claude-builder] | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID | review ID | agent ID codex|claude|gemini [--run-included]";
+  "factory issue ID REPO NUMBER SCOPE | approve ID FILE... [--fix] [--review | --claude-builder] | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | review ID | agent ID codex|claude|gemini [--run-included]";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -161,10 +162,12 @@ function main(): void {
   }
   const execute =
     command === "agent" && args[1] === "--run-included" && args.length === 2;
+  const skipInstall =
+    command === "check" && args.length === 1 && args[0] === "--skip-install";
   if (
     !queued &&
     !execute &&
-    command !== "check" &&
+    !(command === "check" && (args.length === 0 || skipInstall)) &&
     command !== "approve" &&
     command !== "unqueue"
   )
@@ -202,20 +205,38 @@ function main(): void {
       if (args[0] === "codex") save("needs-check");
       return;
     }
-    const check = (): void => {
+    const lockHash = (): string | null => {
+      const lockfile = join(cwd, "package-lock.json");
+      return existsSync(lockfile)
+        ? createHash("sha256").update(readFileSync(lockfile)).digest("hex")
+        : null;
+    };
+    const check = (reuseInstall = false): void => {
+      const currentLock = lockHash();
+      if (reuseInstall) {
+        if (!existsSync(join(cwd, "node_modules")))
+          throw Error(
+            "Cannot --skip-install without node_modules. Run check without --skip-install first.",
+          );
+        if (currentLock !== null && job.lockHash !== currentLock)
+          throw Error(
+            "package-lock.json changed since last install. Run check without --skip-install.",
+          );
+      }
       save("checking");
       const before = snapshot(dir);
       const log = join(dir, "checks.log");
       const fd = openSync(log, "w");
+      const steps = [
+        ...(reuseInstall ? [] : [["npm", "ci"]]),
+        ["npm", "run", "type-check"],
+        ["npm", "test"],
+        ["npm", "run", "build:ts"],
+        ["npm", "run", "build:web"],
+        ["git", "diff", "--check", job.base, before],
+      ];
       try {
-        for (const parts of [
-          ["npm", "ci"],
-          ["npm", "run", "type-check"],
-          ["npm", "test"],
-          ["npm", "run", "build:ts"],
-          ["npm", "run", "build:web"],
-          ["git", "diff", "--check", job.base, before],
-        ]) {
+        for (const parts of steps) {
           console.log(parts.join(" "));
           const start = Date.now();
           const result = spawnSync(parts[0], parts.slice(1), {
@@ -237,6 +258,7 @@ function main(): void {
       } finally {
         closeSync(fd);
       }
+      if (!reuseInstall) job.lockHash = currentLock;
       job.tree = snapshot(dir);
       if (before !== job.tree)
         throw Error(
@@ -248,7 +270,7 @@ function main(): void {
       console.log(id, job.status, join(dir, "report.md"));
       return;
     }
-    check();
+    check(skipInstall);
     save("checks-passed");
     console.log(
       "Review behavior and diff before acceptance.",
