@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /** Local jobs for trusted repositories. No daemon, push, merge, or automatic model calls. */
+import { issue, approve, next, executeJob } from "./queue.mts";
 import { agent } from "./agents.mts";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -15,9 +16,9 @@ import {
 import { resolve, join } from "node:path";
 
 const root = join(import.meta.dirname, "runs");
-const [command, id, ...args] = process.argv.slice(2);
+const [command, operand, ...args] = process.argv.slice(2);
 const usage =
-  "factory new ID REPO SHA GOAL | status | brief ID | check ID | review ID | agent ID codex|claude|gemini [--run-included]";
+  "factory issue ID REPO NUMBER SCOPE | approve ID FILE... [--fix] [--review | --claude-builder] | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID | review ID | agent ID codex|claude|gemini [--run-included]";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -54,8 +55,9 @@ function main(): void {
       if (existsSync(file)) {
         const job = JSON.parse(readFileSync(file, "utf8"));
         const stale =
-          job.status === "checks-passed" &&
-          job.tree !== snapshot(join(root, name));
+          ["checks-passed", "ready-for-inspection", "review-required"].includes(
+            job.status,
+          ) && job.tree !== snapshot(join(root, name));
         console.log(
           name,
           stale ? "recheck" : job.status,
@@ -66,12 +68,22 @@ function main(): void {
     }
     return;
   }
+  const queued = command === "next";
+  if (queued && (args.length || (operand && operand !== "--run-included")))
+    throw Error(usage);
+  const id = queued ? next(root) : operand;
+  if (queued && !id) {
+    console.log("Queue empty.");
+    return;
+  }
   if (!id || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(id)) throw Error(usage);
   const dir = join(root, id),
     cwd = join(dir, "work"),
     file = join(dir, "job.json");
-  if (command === "new") {
-    const [source, base, goal] = args;
+  if (command === "new" || command === "issue") {
+    const [source, ref, goal] = args;
+    const ticket = command === "issue" ? issue(source, ref) : undefined;
+    const base = ticket ? git(source, "rev-parse", "HEAD") : ref;
     if (
       !source ||
       !goal?.trim() ||
@@ -94,15 +106,28 @@ function main(): void {
     git(cwd, "remote", "remove", "origin");
     writeFileSync(
       file,
-      JSON.stringify({ goal, base, status: "prepared" }, null, 2),
+      JSON.stringify(
+        { goal, base, issue: ticket?.url, status: "prepared" },
+        null,
+        2,
+      ),
     );
+    if (ticket)
+      writeFileSync(
+        join(dir, "issue.md"),
+        ticket.url + "\n" + ticket.title + "\n\n" + ticket.body,
+      );
     writeFileSync(
       join(dir, "brief.md"),
       [
         goal,
         "Base " + base,
         "Follow AGENTS.md. Keep changes local. Stop for unclear scope or failing checks.",
-        "Acceptance and adjacent regression to verify (fill in before work):",
+        ticket
+          ? "Reference " +
+            ticket.url +
+            ". Only the local scope above is authorized. Do not fetch issue text."
+          : "Acceptance and adjacent regression to verify (fill in before work):",
         "",
       ].join("\n"),
     );
@@ -111,20 +136,23 @@ function main(): void {
   }
   const job = JSON.parse(readFileSync(file, "utf8"));
   const brief = readFileSync(join(dir, "brief.md"), "utf8");
+  if (queued && operand !== "--run-included") {
+    console.log(id, job.approval);
+    return;
+  }
   if (command === "brief") {
     console.log(brief, cwd);
     return;
   }
   if (command === "review") {
+    const tree = snapshot(dir);
     console.log(
       brief,
       git(cwd, "status", "--short"),
-      git(cwd, "diff", "--stat", job.base),
+      git(cwd, "diff", "--stat", job.base, tree),
     );
-    console.log(
-      "Inspect untracked files separately before sharing. Tracked patch follows.",
-    );
-    console.log(git(cwd, "diff", job.base));
+    console.log("Patch including nonignored new files follows.");
+    console.log(git(cwd, "diff", job.base, tree));
     return;
   }
   if (command === "agent" && args.length === 1) {
@@ -133,7 +161,14 @@ function main(): void {
   }
   const execute =
     command === "agent" && args[1] === "--run-included" && args.length === 2;
-  if (!execute && command !== "check") throw Error(usage);
+  if (
+    !queued &&
+    !execute &&
+    command !== "check" &&
+    command !== "approve" &&
+    command !== "unqueue"
+  )
+    throw Error(usage);
   const lock = join(root, ".checking");
   closeSync(openSync(lock, "wx"));
   const save = (status: string): void => {
@@ -141,52 +176,86 @@ function main(): void {
     writeFileSync(file, JSON.stringify(job, null, 2));
   };
   try {
+    if (readFileSync(file, "utf8") !== JSON.stringify(job, null, 2))
+      throw Error("Job changed. Retry.");
+    if (command === "unqueue") {
+      if (job.status !== "queued")
+        throw Error("Only a queued job can be unqueued.");
+      delete job.approval;
+      save("prepared");
+      return;
+    }
+    if (queued && job.status !== "queued")
+      throw Error("Job is no longer queued.");
+    if (!queued && job.status === "queued")
+      throw Error("Use next for queued jobs.");
+    if (command === "approve") {
+      if (job.status !== "prepared")
+        throw Error("Only prepared jobs can be queued.");
+      job.approval = approve(brief, args);
+      save("queued");
+      console.log(id, job.status);
+      return;
+    }
     if (execute) {
       agent(dir, args[0], true);
       if (args[0] === "codex") save("needs-check");
       return;
     }
-    save("checking");
-    const before = snapshot(dir);
-    const log = join(dir, "checks.log");
-    const fd = openSync(log, "w");
-    try {
-      for (const parts of [
-        ["npm", "ci"],
-        ["npm", "run", "type-check"],
-        ["npm", "test"],
-        ["npm", "run", "build:ts"],
-        ["npm", "run", "build:web"],
-        ["git", "diff", "--check", job.base],
-      ]) {
-        console.log(parts.join(" "));
-        const start = Date.now();
-        const result = spawnSync(parts[0], parts.slice(1), {
-          cwd,
-          stdio: ["ignore", fd, fd],
-          timeout: 600000,
-        });
-        writeFileSync(
-          fd,
-          JSON.stringify({
-            parts,
-            ms: Date.now() - start,
-            status: result.status,
-          }) + "\n",
-        );
-        if (result.status !== 0)
-          throw Error("Stopped at " + parts.join(" ") + ". See " + log);
+    const check = (): void => {
+      save("checking");
+      const before = snapshot(dir);
+      const log = join(dir, "checks.log");
+      const fd = openSync(log, "w");
+      try {
+        for (const parts of [
+          ["npm", "ci"],
+          ["npm", "run", "type-check"],
+          ["npm", "test"],
+          ["npm", "run", "build:ts"],
+          ["npm", "run", "build:web"],
+          ["git", "diff", "--check", job.base, before],
+        ]) {
+          console.log(parts.join(" "));
+          const start = Date.now();
+          const result = spawnSync(parts[0], parts.slice(1), {
+            cwd,
+            stdio: ["ignore", fd, fd],
+            timeout: 600000,
+          });
+          writeFileSync(
+            fd,
+            JSON.stringify({
+              parts,
+              ms: Date.now() - start,
+              status: result.status,
+            }) + "\n",
+          );
+          if (result.status !== 0)
+            throw Error("Stopped at " + parts.join(" ") + ". See " + log);
+        }
+      } finally {
+        closeSync(fd);
       }
-    } finally {
-      closeSync(fd);
+      job.tree = snapshot(dir);
+      if (before !== job.tree)
+        throw Error(
+          "Source changed while checking. Inspect changes and rerun.",
+        );
+    };
+    if (queued) {
+      executeJob(dir, job.approval, job.base, save, () => snapshot(dir), check);
+      console.log(id, job.status, join(dir, "report.md"));
+      return;
     }
-    job.tree = snapshot(dir);
-    if (before !== job.tree)
-      throw Error("Source changed while checking. Inspect changes and rerun.");
+    check();
     save("checks-passed");
-    console.log("Review behavior and diff before acceptance.", log);
+    console.log(
+      "Review behavior and diff before acceptance.",
+      join(dir, "checks.log"),
+    );
   } catch (e) {
-    if (!execute) save("failed");
+    if (command === "check" && job.status === "checking") save("failed");
     throw e;
   } finally {
     unlinkSync(lock);
