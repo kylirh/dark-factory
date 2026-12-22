@@ -1,4 +1,5 @@
 /** Temporary local repositories and CLI doubles only. No network or subscription needed. */
+import { digest } from "./schedule.mts";
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -18,7 +19,7 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const repo = join(dir, "source");
   mkdirSync(repo);
-  for (const f of ["agents.mts", "factory.mts", "queue.mts"])
+  for (const f of ["agents.mts", "factory.mts", "queue.mts", "schedule.mts"])
     copyFileSync(join(import.meta.dirname, f), join(dir, f));
   const git = (...a: string[]) =>
     execFileSync("git", a, { cwd: repo, encoding: "utf8" }).trim();
@@ -60,6 +61,7 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
       encoding: "utf8",
       env: {
         ...process.env,
+        HOME: dir,
         FACTORY_GEMINI_MODEL: "",
         PATH: dir + ":" + process.env.PATH,
       },
@@ -112,7 +114,7 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
 test("a queued issue spends only approved calls and blocks unexpected edits", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "queue-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const f of ["agents.mts", "factory.mts", "queue.mts"])
+  for (const f of ["agents.mts", "factory.mts", "queue.mts", "schedule.mts"])
     copyFileSync(join(import.meta.dirname, f), join(dir, f));
   const repo = join(dir, "repo");
   mkdirSync(repo);
@@ -156,6 +158,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
       encoding: "utf8",
       env: {
         ...process.env,
+        HOME: dir,
         FACTORY_GEMINI_MODEL: "gemini-test",
         PATH: dir + ":" + process.env.PATH,
       },
@@ -183,6 +186,10 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   run("unqueue", "fix");
   assert.match(run("next"), /empty/);
   run("approve", "fix", "result", "--fix", "--review");
+  assert.match(
+    cli("schedule", "fix", "bad", "--run-included").stderr,
+    /no fix/,
+  );
   run("approve", "outside", "another");
   run("approve", "edited", "result");
   run("approve", "risk", "result", "server/game.ts");
@@ -205,6 +212,57 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   writeFileSync(job("edited", "brief.md"), "new task");
   assert.match(cli("next", "--run-included").stderr, /changed/);
   assert.equal(existsSync(job("edited", "calls.jsonl")), false);
+  // Move the child clock without changing the approved job or waiting overnight.
+  mock("plutil", "cat");
+  mock("launchctl", "exit 0");
+  const now = new Date(Date.now() + 3600000);
+  const time = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 16);
+  const clock = join(dir, "clock.mjs");
+  const fire = (id: string, hours: number, stamp: string) =>
+    spawnSync(
+      process.execPath,
+      ["--import", clock, "factory.mts", "fire", id, stamp],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: dir,
+          PATH: dir + ":" + process.env.PATH,
+          HOURS: String(hours),
+        },
+      },
+    );
+  writeFileSync(
+    clock,
+    "const real=Date.now();Date.now=()=>real+Number(process.env.HOURS)*3600000;",
+  );
+  for (const id of ["night", "cancel", "late"]) {
+    run("issue", id, repo, "503", "Add result");
+    run("approve", id, "result");
+    assert.notEqual(cli("schedule", id, time).status, 0);
+    run("schedule", id, time, "--run-included");
+    const stamp = digest(JSON.parse(readFileSync(job(id, "job.json"), "utf8")));
+    assert.match(run("fire", id, stamp), /waiting/);
+    assert.notEqual(cli("check", id).status, 0);
+    assert.notEqual(fire(id, 2, "wrong").status, 0);
+    if (id === "cancel") run("cancel", id);
+    const result = fire(id, id === "late" ? 10 : 2, stamp);
+    if (id === "night") {
+      assert.match(result.stdout, /ready-for-inspection/);
+      assert.notEqual(fire(id, 2, stamp).status, 0);
+      assert.deepEqual(calls(id), ["codex"]);
+    } else {
+      assert.match(
+        run("status"),
+        id === "late" ? /late missed/ : /cancel prepared/,
+      );
+      assert.equal(existsSync(job(id, "calls.jsonl")), false);
+    }
+    assert.equal(existsSync(job("risk", "calls.jsonl")), false);
+  }
   mock(
     "codex",
     `if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi

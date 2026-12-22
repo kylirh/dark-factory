@@ -1,5 +1,12 @@
 #!/usr/bin/env node
-/** Local jobs for trusted repositories. No daemon, push, merge, or automatic model calls. */
+/** Local jobs for trusted repositories. No daemon, push, merge, or unapproved model calls. */
+import {
+  digest,
+  schedule,
+  startTime,
+  removeSchedule,
+  startWindowMs,
+} from "./schedule.mts";
 import { issue, approve, next, executeJob } from "./queue.mts";
 import { agent } from "./agents.mts";
 import { createHash } from "node:crypto";
@@ -19,7 +26,7 @@ import { resolve, join } from "node:path";
 const root = join(import.meta.dirname, "runs");
 const [command, operand, ...args] = process.argv.slice(2);
 const usage =
-  "factory issue ID REPO NUMBER SCOPE | approve ID FILE... [--fix] [--review | --claude-builder] | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | review ID | agent ID codex|claude|gemini [--run-included]";
+  "factory issue ID REPO NUMBER SCOPE | approve ID FILE... [--fix] [--review | --claude-builder] | schedule ID YYYY-MM-DDTHH:mm --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | review ID | agent ID codex|claude|gemini [--run-included]";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -61,7 +68,15 @@ function main(): void {
           ) && job.tree !== snapshot(join(root, name));
         console.log(
           name,
-          stale ? "recheck" : job.status,
+          stale
+            ? "recheck"
+            : job.status === "scheduled"
+              ? (Date.now() >= job.at + startWindowMs
+                  ? "missed"
+                  : "scheduled") +
+                " " +
+                new Date(job.at).toLocaleString()
+              : job.status,
           job.base.slice(0, 10),
           job.goal,
         );
@@ -137,6 +152,15 @@ function main(): void {
   }
   const job = JSON.parse(readFileSync(file, "utf8"));
   const brief = readFileSync(join(dir, "brief.md"), "utf8");
+  const fire = command === "fire";
+  if (fire) {
+    if (job.status !== "scheduled" || args[0] !== digest(job))
+      throw Error("Schedule changed or consumed.");
+    if (Date.now() < job.at) {
+      console.log(id, "waiting until", new Date(job.at).toString());
+      return;
+    }
+  }
   if (queued && operand !== "--run-included") {
     console.log(id, job.approval);
     return;
@@ -166,6 +190,9 @@ function main(): void {
     command === "check" && args.length === 1 && args[0] === "--skip-install";
   if (
     !queued &&
+    !fire &&
+    command !== "schedule" &&
+    command !== "cancel" &&
     !execute &&
     !(command === "check" && (args.length === 0 || skipInstall)) &&
     command !== "approve" &&
@@ -181,6 +208,45 @@ function main(): void {
   try {
     if (readFileSync(file, "utf8") !== JSON.stringify(job, null, 2))
       throw Error("Job changed. Retry.");
+    if (command === "schedule") {
+      if (
+        job.status !== "queued" ||
+        job.approval.builder !== "codex" ||
+        job.approval.fix ||
+        job.approval.review ||
+        args.length !== 2 ||
+        args[1] !== "--run-included"
+      )
+        throw Error(
+          "Schedule one queued Codex job with --run-included and no fix or review.",
+        );
+      job.at = startTime(args[0]);
+      save("scheduled");
+      try {
+        schedule(dir, digest(job), job.at);
+      } catch (error) {
+        delete job.at;
+        save("queued");
+        throw error;
+      }
+      console.log(id, "scheduled", new Date(job.at).toString());
+      return;
+    }
+    if (fire || command === "cancel") {
+      if (job.status !== "scheduled") throw Error("No pending schedule.");
+      const stamp = digest(job);
+      const missed = Date.now() >= job.at + startWindowMs;
+      delete job.at;
+      if (!fire || missed) delete job.approval;
+      save(!fire ? "prepared" : missed ? "missed" : "running");
+      removeSchedule(dir, stamp, !fire);
+      if (!fire) return;
+      if (missed) {
+        console.log(id, "missed start window");
+        return;
+      }
+    } else if (job.status === "scheduled")
+      throw Error("Cancel the schedule first.");
     if (command === "unqueue") {
       if (job.status !== "queued")
         throw Error("Only a queued job can be unqueued.");
@@ -265,7 +331,7 @@ function main(): void {
           "Source changed while checking. Inspect changes and rerun.",
         );
     };
-    if (queued) {
+    if (queued || fire) {
       executeJob(dir, job.approval, job.base, save, () => snapshot(dir), check);
       console.log(id, job.status, join(dir, "report.md"));
       return;

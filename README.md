@@ -2,7 +2,7 @@
 
 A local command-line queue for small, reviewable changes to [Dark War](https://github.com/kylirh/dark-war). Give it a GitHub issue, a specific outcome and an exact list of files. It runs one approved job in a separate clone, verifies the result and leaves a patch for inspection.
 
-**No daemon, scheduled model traffic, automatic merging or publishing.** GitHub hosts this code and runs offline tests with fake providers. Jobs, logs and credentials stay off GitHub. A live provider receives the prompt and any context its client reads.
+**Local by default. No recurring model calls, automatic merging or publishing.** GitHub hosts this code and runs offline tests with fake providers. Jobs, logs and credentials stay off GitHub. A live provider receives the prompt and any context its client reads.
 
 ## Requirements
 
@@ -37,6 +37,21 @@ cat runs/docs-1/report.md
 ```
 
 An empty queue exits without calling a provider. Running another job requires another explicit invocation. Each job uses the base captured at import. Refresh dependent tasks from a new checkout after their prerequisites land.
+
+## One overnight job on macOS
+
+After previewing an approved Codex job, choose a local time between one minute and 24 hours ahead. This example schedules tomorrow at 1 AM if it falls in that window.
+
+```sh
+./factory.mts schedule docs-1 "$(date -v+1d +%Y-%m-%dT01:00)" --run-included
+./factory.mts status
+# To withdraw before it starts
+# ./factory.mts cancel docs-1
+```
+
+Scheduling removes the job from `next`. Cancellation returns it to `prepared`. The Mac's calendar service checks the exact approval and time at login and at the scheduled minute. The initial `waiting` entry in `runs/docs-1/overnight.log` confirms loading without starting a model. Keep the Mac awake and signed in for an on-time start. A wake or login less than eight hours late can still start the job. After that it expires.
+
+Only one low-effort Codex session is allowed per schedule. No correction, reviewer, fallback or automatic retry. Keep the factory, Node and CLI in place and leave the queue idle at the start time. A busy lock stops the attempt. Inspect `overnight.log`, `report.md` and `./factory.mts review docs-1` in the morning. If the timer was blocked, check status and cancel any pending schedule before preparing a fresh attempt.
 
 ## Cost and review controls
 
