@@ -1,4 +1,5 @@
 /** Temporary local repositories and CLI doubles only. No network or subscription needed. */
+import { digest } from "./schedule.mts";
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -19,6 +20,7 @@ const FACTORY_FILES = [
   "factory.mts",
   "queue.mts",
   "screenshot.mts",
+  "schedule.mts",
 ];
 
 test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
@@ -90,7 +92,10 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
     readFileSync(join(job, "codex-args"), "utf8"),
     /--effort/,
   );
-  assert.match(readFileSync(join(job, "usage.log"), "utf8"), /claude review .* tokens 15/);
+  assert.match(
+    readFileSync(join(job, "usage.log"), "utf8"),
+    /claude review .* tokens 15/,
+  );
   assert.notEqual(cli("agent", "job", "gemini", "--run-included").status, 0);
   assert.equal(
     readFileSync(join(job, "calls.jsonl"), "utf8").trim().split("\n").length,
@@ -177,6 +182,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
       encoding: "utf8",
       env: {
         ...process.env,
+        HOME: dir,
         FACTORY_GEMINI_MODEL: "gemini-test",
         PATH: dir + ":" + process.env.PATH,
       },
@@ -232,6 +238,92 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   writeFileSync(job("edited", "brief.md"), "new task");
   assert.match(cli("next", "--run-included").stderr, /changed/);
   assert.equal(existsSync(job("edited", "calls.jsonl")), false);
+  mock("plutil", "cat");
+  mock("launchctl", "exit 0");
+  const clock = join(dir, "clock.mjs");
+  writeFileSync(
+    clock,
+    "const real=Date.now();Date.now=()=>real+Number(process.env.HOURS)*3600000;",
+  );
+  const fire = (id: string, hours: number) => {
+    const stamp = digest(
+      JSON.parse(readFileSync(job(id, "batch.json"), "utf8")),
+    );
+    return spawnSync(
+      process.execPath,
+      ["--import", clock, "factory.mts", "fire", id, stamp],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: dir,
+          PATH: dir + ":" + process.env.PATH,
+          HOURS: String(hours),
+        },
+      },
+    );
+  };
+  const now = new Date(Date.now() + 3600000);
+  const time = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 16);
+  for (const id of [
+    "night",
+    "budget",
+    "unknown",
+    "late",
+    "cancel",
+    "failed",
+    "tamper",
+  ]) {
+    const ids = [id, id + "-b", id + "-c"];
+    mock(
+      "codex",
+      `if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi
+    case "$*" in *--help*) exit;; esac
+    cat > ../received
+    echo change > result
+    echo 'tokens used ${id === "budget" ? "50,000" : id === "unknown" ? "unknown" : "42"}' >&2`,
+    );
+    for (const name of ids) {
+      run(
+        "new",
+        name,
+        repo,
+        execFileSync("git", ["rev-parse", "HEAD"], {
+          cwd: repo,
+          encoding: "utf8",
+        }).trim(),
+        "Add result",
+      );
+      run("approve", name, "result");
+    }
+    assert.notEqual(cli("schedule", id, time, id, "--run-included").status, 0);
+    assert.notEqual(cli("schedule", id, time).status, 0);
+    run("schedule", id, time, ...ids.slice(1), "--run-included");
+    assert.match(fire(id, 0).stdout, /waiting/);
+    assert.notEqual(cli("check", id).status, 0);
+    if (id === "cancel") run("cancel", id);
+    if (id === "failed") writeFileSync(job(id, "fail"), "");
+    if (id === "tamper") writeFileSync(job(id, "brief.md"), "edited");
+    const result = fire(id, id === "late" ? 10 : 2);
+    assert.equal(result.status === 0, id === "night", result.stderr);
+    assert.notEqual(fire(id, 2).status, 0);
+    const report = readFileSync(job(id, "morning.md"), "utf8");
+    if (id === "night") assert.match(report, /Known tokens 126/);
+    if (id === "unknown") assert.match(report, /Usage unavailable/);
+    if (id === "budget") assert.match(report, /threshold reached/);
+    for (const name of ids) {
+      if (
+        id === "night" ||
+        (name === id && ["failed", "budget", "unknown"].includes(id))
+      )
+        assert.deepEqual(calls(name), ["codex"]);
+      else assert.equal(existsSync(job(name, "calls.jsonl")), false);
+    }
+    assert.equal(existsSync(job("risk", "calls.jsonl")), false);
+  }
   mock(
     "codex",
     `if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi
@@ -324,8 +416,15 @@ printf '\\211PNG\\r\\n\\032\\nfake' > "$out"
   run("new", "combat", repo, base, "Add combat prototype");
   assert.notEqual(cli("approve", "combat", "**").status, 0);
   assert.notEqual(
-    cli("approve", "combat", "src/combat/**", "--builder", "gemini", "--reviewer", "gemini")
-      .status,
+    cli(
+      "approve",
+      "combat",
+      "src/combat/**",
+      "--builder",
+      "gemini",
+      "--reviewer",
+      "gemini",
+    ).status,
     0,
   );
   run(

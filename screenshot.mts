@@ -83,7 +83,7 @@ export async function captureScreenshot(
         [
           "--headless=new",
           "--disable-gpu",
-          "--no-sandbox",
+          "--user-data-dir=" + join(dir, "chrome-profile"),
           "--window-size=1280,720",
           "--virtual-time-budget=4000",
           "--screenshot=" + outPath,

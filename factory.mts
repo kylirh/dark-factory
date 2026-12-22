@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-/** Local jobs for trusted repositories. No daemon, push, merge, or automatic model calls. */
+/** Local jobs for trusted repositories. No daemon, push, merge, or unapproved model calls. */
 import { issue, approve, next, executeJob } from "./queue.mts";
+import { overnight } from "./schedule.mts";
 import { agent } from "./agents.mts";
 import { captureScreenshot } from "./screenshot.mts";
 import { createHash } from "node:crypto";
@@ -20,7 +21,7 @@ import { resolve, join } from "node:path";
 const root = join(import.meta.dirname, "runs");
 const [command, operand, ...args] = process.argv.slice(2);
 const usage =
-  "factory issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder codex|claude|gemini] [--reviewer codex|claude|gemini] [--fix] [--screenshot] | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini [--run-included]";
+  "factory issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder codex|claude|gemini] [--reviewer codex|claude|gemini] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ID] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini [--run-included]";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -62,7 +63,11 @@ async function main(): Promise<void> {
           ) && job.tree !== snapshot(join(root, name));
         console.log(
           name,
-          stale ? "recheck" : job.status,
+          stale
+            ? "recheck"
+            : job.status === "scheduled"
+              ? "scheduled " + new Date(job.at).toLocaleString()
+              : job.status,
           job.base.slice(0, 10),
           job.goal,
         );
@@ -82,6 +87,18 @@ async function main(): Promise<void> {
   const dir = join(root, id),
     cwd = join(dir, "work"),
     file = join(dir, "job.json");
+  if (["schedule", "fire", "cancel"].includes(command)) {
+    const lock = join(root, ".checking");
+    closeSync(openSync(lock, "wx"));
+    try {
+      await overnight(root, command, id, args, async (folder) =>
+        runVerified(folder, true, false),
+      );
+    } finally {
+      unlinkSync(lock);
+    }
+    return;
+  }
   if (command === "new" || command === "issue") {
     const [source, ref, goal] = args;
     const ticket = command === "issue" ? issue(source, ref) : undefined;
@@ -181,7 +198,9 @@ async function main(): Promise<void> {
       throw Error(
         "Job must be verified and unchanged before apply. Run check first.",
       );
-    const target = resolve(args[0] ?? job.source ?? "");
+    if (!args[0] && !job.source)
+      throw Error("Pass the target repository explicitly.");
+    const target = resolve(args[0] ?? job.source);
     if (!target || !existsSync(join(target, ".git")))
       throw Error("Target repository not found. Pass REPO explicitly.");
     if (git(target, "status", "--porcelain"))
@@ -233,6 +252,7 @@ async function main(): Promise<void> {
   try {
     if (readFileSync(file, "utf8") !== JSON.stringify(job, null, 2))
       throw Error("Job changed. Retry.");
+    if (job.status === "scheduled") throw Error("Cancel the schedule first.");
     if (command === "unqueue") {
       if (job.status !== "queued")
         throw Error("Only a queued job can be unqueued.");
@@ -257,6 +277,25 @@ async function main(): Promise<void> {
       if (args[0] === "codex") save("needs-check");
       return;
     }
+    await runVerified(dir, queued, skipInstall);
+  } finally {
+    unlinkSync(lock);
+  }
+}
+
+async function runVerified(
+  dir: string,
+  queued: boolean,
+  skipInstall: boolean,
+): Promise<void> {
+  const file = join(dir, "job.json"),
+    cwd = join(dir, "work");
+  const job = JSON.parse(readFileSync(file, "utf8"));
+  const save = (status: string): void => {
+    job.status = status;
+    writeFileSync(file, JSON.stringify(job, null, 2));
+  };
+  try {
     const lockHash = (): string | null => {
       const lockfile = join(cwd, "package-lock.json");
       return existsSync(lockfile)
@@ -276,19 +315,23 @@ async function main(): Promise<void> {
           );
       }
       save("checking");
-      const before = snapshot(dir);
+      let before = snapshot(dir);
       const log = join(dir, "checks.log");
+
+      const formatted = git(
+        cwd,
+        "diff",
+        "--name-only",
+        "--diff-filter=ACMR",
+        "-z",
+        job.base,
+        before,
+      )
+        .split("\0")
+        .filter((p) => /\.(ts|js|mjs|css|ya?ml|json)$/.test(p));
       const fd = openSync(log, "w");
-      const steps = [
-        ...(reuseInstall ? [] : [["npm", "ci"]]),
-        ["npm", "run", "type-check"],
-        ["npm", "test"],
-        ["npm", "run", "build:ts"],
-        ["npm", "run", "build:web"],
-        ["git", "diff", "--check", job.base, before],
-      ];
       try {
-        for (const parts of steps) {
+        const step = (...parts: string[]): void => {
           console.log(parts.join(" "));
           const start = Date.now();
           const result = spawnSync(parts[0], parts.slice(1), {
@@ -306,7 +349,40 @@ async function main(): Promise<void> {
           );
           if (result.status !== 0)
             throw Error("Stopped at " + parts.join(" ") + ". See " + log);
+        };
+        if (!reuseInstall) step("npm", "ci");
+        if (formatted.length && existsSync(join(cwd, "package.json"))) {
+          const prettier = join(cwd, "node_modules/.bin/prettier");
+          if (queued) {
+            if (snapshot(dir) !== before)
+              throw Error("Source changed during install.");
+            step(prettier, "--write", "--", ...formatted);
+            const after = snapshot(dir);
+            const changes = git(
+              cwd,
+              "diff",
+              "--no-renames",
+              "--name-only",
+              "-z",
+              before,
+              after,
+            )
+              .split("\0")
+              .filter(Boolean);
+            if (
+              changes.some((p) => !formatted.includes(p)) ||
+              after === git(cwd, "rev-parse", job.base + "^{tree}")
+            )
+              throw Error("Unexpected formatter edits or empty patch.");
+            before = after;
+          }
+          step(prettier, "--check", "--", ...formatted);
         }
+        step("npm", "run", "type-check");
+        step("npm", "test");
+        step("npm", "run", "build:ts");
+        step("npm", "run", "build:web");
+        step("git", "diff", "--check", job.base, before);
       } finally {
         closeSync(fd);
       }
@@ -327,7 +403,7 @@ async function main(): Promise<void> {
         check,
         () => captureScreenshot(dir),
       );
-      console.log(id, job.status, join(dir, "report.md"));
+      console.log(job.status, join(dir, "report.md"));
       return;
     }
     check(skipInstall);
@@ -337,10 +413,8 @@ async function main(): Promise<void> {
       join(dir, "checks.log"),
     );
   } catch (e) {
-    if (command === "check" && job.status === "checking") save("failed");
+    if (!queued && job.status === "checking") save("failed");
     throw e;
-  } finally {
-    unlinkSync(lock);
   }
 }
 try {

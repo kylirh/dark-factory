@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { agent, isProvider, type Provider } from "./agents.mts";
 
 export const SENSITIVE_PATH =
-  /^(server|electron|src\/net)\/|save|checkpoint|serializ|src\/engine\/core\/game\.ts/;
+  /^(server|electron|src\/net|\.github\/workflows)\/|save|checkpoint|serializ|src\/engine\/core\/game\.ts/;
 
 export function issue(
   source: string,
@@ -50,7 +50,10 @@ function isValidScopePattern(pattern: string): boolean {
   );
 }
 
-export function matchesApprovedScope(file: string, patterns: string[]): boolean {
+export function matchesApprovedScope(
+  file: string,
+  patterns: string[],
+): boolean {
   const sensitive = SENSITIVE_PATH.test(file);
   for (const p of patterns) {
     if (p === file) return true;
@@ -152,7 +155,7 @@ export async function executeJob(
   const scope =
     "Only edit files matching: " +
     approval.paths.join(", ") +
-    ". Sensitive files require exact approval. The factory runs the full checks.";
+    ". Sensitive files require exact approval. Match Prettier formatting. The factory runs the full checks.";
   const start = Date.now();
   let calls = 0,
     summary = "",

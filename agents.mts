@@ -90,8 +90,6 @@ export function agent(
 ): string {
   if (!isProvider(role)) throw Error("Choose codex, claude or gemini.");
   const brief = readFileSync(join(dir, "brief.md"), "utf8") + "\n" + extra;
-  const google = role === "gemini",
-    claude = role === "claude";
   const prompt = builder
     ? "Implement one scoped local change. Do not contact other agents, commit, push or deploy. Return changes and verification in 150 words.\n" +
       brief
@@ -105,6 +103,56 @@ export function agent(
     console.log(prompt);
     return prompt;
   }
+  const { cli, flags, env } = provider(dir, role, builder);
+  const start = Date.now();
+  appendFileSync(
+    join(dir, "calls.jsonl"),
+    JSON.stringify({
+      role,
+      mode: builder ? "build" : "review",
+      start,
+      bytes: Buffer.byteLength(prompt),
+    }) + "\n",
+  );
+  const output = spawnSync(cli, flags, {
+    env,
+    cwd: builder ? join(dir, "work") : dir,
+    input: prompt,
+    encoding: "utf8",
+    timeout: builder ? 900000 : 120000,
+    maxBuffer: 4000000,
+  });
+  writeFileSync(
+    join(dir, role + "-" + start + ".log"),
+    [output.stdout, output.stderr, output.error?.message].join("\n"),
+  );
+  const parsed = parseProviderOutput(
+    role,
+    output.stdout ?? "",
+    output.stderr ?? "",
+  );
+  appendFileSync(
+    join(dir, "usage.log"),
+    [
+      role,
+      builder ? "build" : "review",
+      start,
+      Date.now() - start + "ms",
+      "tokens",
+      parsed.tokens,
+      "exit",
+      output.status ?? "interrupted",
+    ].join(" ") + "\n",
+  );
+  if (output.status !== 0)
+    throw Error("Provider stopped. Inspect the run log. No automatic retry.");
+  console.log(parsed.text);
+  return parsed.text;
+}
+
+function provider(dir: string, role: Provider, builder: boolean) {
+  const google = role === "gemini",
+    claude = role === "claude";
   const env = { ...process.env };
   for (const key of Object.keys(env))
     if (
@@ -139,7 +187,7 @@ export function agent(
           }
         })()
       : google
-        ? /signed in/i.test(auth.stdout + auth.stderr)
+        ? /^signed in as /im.test(auth.stdout + auth.stderr)
         : /logged in using chatgpt/i.test(auth.stdout + auth.stderr));
   if (!authOk)
     throw Error(
@@ -189,48 +237,25 @@ export function agent(
           "--ignore-user-config",
           "-",
         ];
-  const start = Date.now();
-  appendFileSync(
-    join(dir, "calls.jsonl"),
-    JSON.stringify({
-      role,
-      mode: builder ? "build" : "review",
-      start,
-      bytes: Buffer.byteLength(prompt),
-    }) + "\n",
+  return { cli, flags, env };
+}
+
+/** Check subscription login and CLI syntax without starting a model. */
+export function preflight(dir: string, role: Provider): string {
+  const { cli, flags, env } = provider(dir, role, true);
+  const help = spawnSync(
+    cli,
+    role === "codex" ? [...flags.slice(0, -1), "--help"] : ["--help"],
+    { cwd: dir, env, encoding: "utf8", timeout: 15000 },
   );
-  const output = spawnSync(cli, flags, {
-    env,
-    cwd: builder ? join(dir, "work") : dir,
-    input: prompt,
-    encoding: "utf8",
-    timeout: builder ? 900000 : 120000,
-    maxBuffer: 4000000,
-  });
-  writeFileSync(
-    join(dir, role + "-" + start + ".log"),
-    [output.stdout, output.stderr, output.error?.message].join("\n"),
-  );
-  const parsed = parseProviderOutput(
-    role,
-    output.stdout ?? "",
-    output.stderr ?? "",
-  );
-  appendFileSync(
-    join(dir, "usage.log"),
-    [
-      role,
-      builder ? "build" : "review",
-      start,
-      Date.now() - start + "ms",
-      "tokens",
-      parsed.tokens,
-      "exit",
-      output.status ?? "interrupted",
-    ].join(" ") + "\n",
-  );
-  if (output.status !== 0)
-    throw Error("Provider stopped. Inspect the run log. No automatic retry.");
-  console.log(parsed.text);
-  return parsed.text;
+  if (
+    help.status !== 0 ||
+    (role !== "codex" &&
+      flags.some(
+        (flag) =>
+          flag.startsWith("--") && !(help.stdout + help.stderr).includes(flag),
+      ))
+  )
+    throw Error("Incompatible " + cli + " CLI. Check builder flags.");
+  return cli;
 }

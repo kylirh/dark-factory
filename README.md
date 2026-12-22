@@ -2,7 +2,7 @@
 
 A local command-line queue for small, reviewable changes to [Dark War](https://github.com/kylirh/dark-war). Give it a GitHub issue, a specific outcome and a file or directory scope. It runs one approved job in a separate clone, verifies the result and leaves a patch (and optional browser screenshot) for inspection.
 
-**No daemon, scheduled model traffic, automatic merging or publishing.** GitHub hosts this code and runs offline tests with fake providers. Jobs, logs and credentials stay off GitHub. A live provider receives the prompt and any context its client reads.
+**No recurring model calls, automatic merging or publishing.** GitHub hosts this code and runs offline tests with fake providers. Jobs, logs and credentials stay off GitHub. A live provider receives the prompt and any context its client reads.
 
 ## Requirements
 
@@ -40,7 +40,25 @@ cat runs/docs-1/report.md
 
 `apply` verifies that the job is still unchanged since its last check and that the target repository is clean, then applies the patch with `git apply --3way` without committing or pushing.
 
-An empty queue exits without calling a provider. Running another job requires another explicit invocation. Each job uses the base captured at import. Refresh dependent tasks from a new checkout after their prerequisites land.
+An empty queue exits without calling a provider. Each manual invocation handles one job. Each job uses the base captured at import. Refresh dependent tasks from a new checkout after their prerequisites land.
+
+## One overnight batch on macOS
+
+Choose one to three fresh, independently approved jobs with exact files. Each gets one builder, with no reviewer, correction or automatic retry. Use `--builder gemini` for Antigravity, `--builder claude` for Claude Code or `--builder codex` for Codex. The first job ID identifies the whole batch. The others run in the listed order, even if other jobs are queued.
+
+```sh
+# Replace the IDs with your queued jobs. Choose a time 1 minute to 24 hours ahead.
+export FACTORY_GEMINI_MODEL=gemini-4-neon-low
+./factory.mts schedule first "$(date -v+1H +%Y-%m-%dT%H:%M)" second third --run-included
+./factory.mts status
+# To cancel before the batch starts, run ./factory.mts cancel first
+cat runs/first/overnight.log
+cat runs/first/morning.md
+```
+
+The factory checks CLI options and logins at scheduling and again at launch. A local LaunchAgent checks the time at login and at the scheduled minute. Keep the Mac signed in, awake, and the factory idle. A late start is allowed for eight hours. A busy lock prevents execution. Check the log and cancel any pending schedule before reapproving it.
+
+The batch stops on failure, unknown usage, or 50,000 reported tokens. This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Skipped jobs return to prepared and require approval again. The morning report links each attempted job to its checks and patch summary. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
 
 ## Cost, scope and review controls
 
@@ -56,7 +74,7 @@ An empty queue exits without calling a provider. Running another job requires an
 
 Review and correction are opt-in. A job can invoke at most three CLI sessions. Each session may make multiple model requests. Builder prompts are capped at 6 KB and review packets at 24 KB. These limits exclude instructions and files the provider reads itself. Builder timeout is 15 minutes and review timeout is two minutes.
 
-Changes to server, networking, Electron, saves and selected engine files require exact file approval (directory globs cannot authorize them) and trigger a review hold even without a paid call. Inspect `evidence.md` and any findings yourself. A review never grants merge permission.
+Changes to GitHub workflows, server, networking, Electron, saves and selected engine files require exact file approval (directory globs cannot authorize them) and trigger a review hold even without a paid call. Inspect `evidence.md` and any findings yourself. A review never grants merge permission.
 
 For Gemini (`agy`) builds or reviews, check `agy login --status` and `agy usage`, disable credit overages, and export `FACTORY_GEMINI_MODEL` with a Gemini ID from `agy models` (e.g. `gemini-4-neon-medium`). You can also preview a packet without running it via `./factory.mts agent docs-1 gemini`.
 
@@ -76,7 +94,7 @@ The first live [#503 run](https://github.com/kylirh/dark-war/commit/5ae7bfef) to
 
 ## Verification and recovery
 
-The Dark War check sequence is `npm ci`, `npm run type-check`, `npm test`, `npm run build:ts`, `npm run build:web` and `git diff --check`. Each step has a ten-minute timeout. During manual iteration, `./factory.mts check ID --skip-install` skips `npm ci` when `node_modules` already exists and `package-lock.json` is unchanged since the last full check; queued runs always run `npm ci`. Run `./factory.mts screenshot ID` anytime after a web build to capture `runs/<id>/screenshots/web.png`. The runner uses a temporary Git index to include nonignored new files. A changed source tree invalidates the previous check result. Status reports `recheck` until you verify it again.
+The Dark War check sequence is `npm ci`, Prettier on changed supported source and configuration files, `npm run type-check`, `npm test`, `npm run build:ts`, `npm run build:web` and `git diff --check`. Queued builds format those files before checking. Manual checks never format them. Each step has a ten-minute timeout. During manual iteration, `./factory.mts check ID --skip-install` skips `npm ci` when `node_modules` already exists and `package-lock.json` is unchanged since the last full check; queued runs always run `npm ci`. Run `./factory.mts screenshot ID` anytime after a web build to capture `runs/<id>/screenshots/web.png`. The runner uses a temporary Git index to include nonignored new files. A changed source tree invalidates the previous check result. Status reports `recheck` until you verify it again.
 
 - `ready-for-inspection` means automated checks passed. Playtest relevant scenarios, inspect the diff and confirm the checked tree in `job.json` matches the intended commit before integrating.
 - `review-required` means a human should inspect the sensitive patch and any independent review findings.
