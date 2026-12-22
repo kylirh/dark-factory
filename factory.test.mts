@@ -1,5 +1,4 @@
 /** Temporary local repositories and CLI doubles only. No network or subscription needed. */
-import { digest } from "./schedule.mts";
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -14,12 +13,20 @@ import {
   copyFileSync,
   existsSync,
 } from "node:fs";
+
+const FACTORY_FILES = [
+  "agents.mts",
+  "factory.mts",
+  "queue.mts",
+  "screenshot.mts",
+];
+
 test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "factory-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const repo = join(dir, "source");
   mkdirSync(repo);
-  for (const f of ["agents.mts", "factory.mts", "queue.mts", "schedule.mts"])
+  for (const f of FACTORY_FILES)
     copyFileSync(join(import.meta.dirname, f), join(dir, f));
   const git = (...a: string[]) =>
     execFileSync("git", a, { cwd: repo, encoding: "utf8" }).trim();
@@ -49,11 +56,11 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
   );
   bin(
     "codex",
-    'if [ "$1" = login ]; then echo "Logged in using ChatGPT"; else cat; fi',
+    'if [ "$1" = login ]; then echo "Logged in using ChatGPT"; else echo "$*" >> ../codex-args; cat; fi',
   );
   bin(
     "claude",
-    'if [ "$1" = auth ]; then echo \'{"authMethod":"claude.ai"}\'; else cat; fi',
+    'if [ "$1" = auth ]; then echo \'{"authMethod":"claude.ai"}\'; else echo \'{"result":"ok","usage":{"input_tokens":10,"output_tokens":5}}\'; fi',
   );
   const cli = (...args: string[]) =>
     spawnSync(process.execPath, ["factory.mts", ...args], {
@@ -61,7 +68,6 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
       encoding: "utf8",
       env: {
         ...process.env,
-        HOME: dir,
         FACTORY_GEMINI_MODEL: "",
         PATH: dir + ":" + process.env.PATH,
       },
@@ -76,6 +82,15 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
   writeFileSync(join(job, "evidence.md"), "selected diff");
   for (const provider of ["claude", "codex"])
     assert.equal(cli("agent", "job", provider, "--run-included").status, 0);
+  assert.match(
+    readFileSync(join(job, "codex-args"), "utf8"),
+    /-c model_reasoning_effort=low/,
+  );
+  assert.doesNotMatch(
+    readFileSync(join(job, "codex-args"), "utf8"),
+    /--effort/,
+  );
+  assert.match(readFileSync(join(job, "usage.log"), "utf8"), /claude review .* tokens 15/);
   assert.notEqual(cli("agent", "job", "gemini", "--run-included").status, 0);
   assert.equal(
     readFileSync(join(job, "calls.jsonl"), "utf8").trim().split("\n").length,
@@ -114,7 +129,7 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
 test("a queued issue spends only approved calls and blocks unexpected edits", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "queue-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const f of ["agents.mts", "factory.mts", "queue.mts", "schedule.mts"])
+  for (const f of FACTORY_FILES)
     copyFileSync(join(import.meta.dirname, f), join(dir, f));
   const repo = join(dir, "repo");
   mkdirSync(repo);
@@ -149,16 +164,19 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   );
   mock(
     "claude",
-    `if [ "$1" = auth ]; then echo '{"authMethod":"claude.ai"}';else cat;fi`,
+    `if [ "$1" = auth ]; then echo '{"authMethod":"claude.ai"}';else echo '{"result":"LGTM","usage":{"input_tokens":100,"output_tokens":23}}';fi`,
   );
-  mock("agy", `if [ "$1" != login ];then cat;fi`);
+  mock(
+    "agy",
+    `if [ "$1" = login ]; then echo "Signed in as test@example.invalid"; exit; fi
+ echo '{"result":"Automated checks passed","usage":{"promptTokenCount":50,"candidatesTokenCount":12}}'`,
+  );
   const cli = (...args: string[]) =>
     spawnSync(process.execPath, ["factory.mts", ...args], {
       cwd: dir,
       encoding: "utf8",
       env: {
         ...process.env,
-        HOME: dir,
         FACTORY_GEMINI_MODEL: "gemini-test",
         PATH: dir + ":" + process.env.PATH,
       },
@@ -186,10 +204,6 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   run("unqueue", "fix");
   assert.match(run("next"), /empty/);
   run("approve", "fix", "result", "--fix", "--review");
-  assert.match(
-    cli("schedule", "fix", "bad", "--run-included").stderr,
-    /no fix/,
-  );
   run("approve", "outside", "another");
   run("approve", "edited", "result");
   run("approve", "risk", "result", "server/game.ts");
@@ -202,67 +216,22 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     readFileSync(job("fix", "received"), "utf8"),
     /untrusted words/,
   );
-  assert.match(readFileSync(job("fix", "report.md"), "utf8"), /tokens 42/);
+  const fixReport = readFileSync(job("fix", "report.md"), "utf8");
+  assert.match(fixReport, /tokens 42/);
+  assert.match(fixReport, /claude review .* tokens 123/);
   assert.match(
     run("agent", "fix", "gemini", "--run-included"),
     /Automated checks passed/,
+  );
+  assert.match(
+    readFileSync(job("fix", "usage.log"), "utf8"),
+    /gemini review .* tokens 62/,
   );
   assert.match(cli("next", "--run-included").stderr, /out-of-scope/);
   assert.equal(existsSync(job("outside", "checks.log")), false);
   writeFileSync(job("edited", "brief.md"), "new task");
   assert.match(cli("next", "--run-included").stderr, /changed/);
   assert.equal(existsSync(job("edited", "calls.jsonl")), false);
-  // Move the child clock without changing the approved job or waiting overnight.
-  mock("plutil", "cat");
-  mock("launchctl", "exit 0");
-  const now = new Date(Date.now() + 3600000);
-  const time = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
-    .toISOString()
-    .slice(0, 16);
-  const clock = join(dir, "clock.mjs");
-  const fire = (id: string, hours: number, stamp: string) =>
-    spawnSync(
-      process.execPath,
-      ["--import", clock, "factory.mts", "fire", id, stamp],
-      {
-        cwd: dir,
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          HOME: dir,
-          PATH: dir + ":" + process.env.PATH,
-          HOURS: String(hours),
-        },
-      },
-    );
-  writeFileSync(
-    clock,
-    "const real=Date.now();Date.now=()=>real+Number(process.env.HOURS)*3600000;",
-  );
-  for (const id of ["night", "cancel", "late"]) {
-    run("issue", id, repo, "503", "Add result");
-    run("approve", id, "result");
-    assert.notEqual(cli("schedule", id, time).status, 0);
-    run("schedule", id, time, "--run-included");
-    const stamp = digest(JSON.parse(readFileSync(job(id, "job.json"), "utf8")));
-    assert.match(run("fire", id, stamp), /waiting/);
-    assert.notEqual(cli("check", id).status, 0);
-    assert.notEqual(fire(id, 2, "wrong").status, 0);
-    if (id === "cancel") run("cancel", id);
-    const result = fire(id, id === "late" ? 10 : 2, stamp);
-    if (id === "night") {
-      assert.match(result.stdout, /ready-for-inspection/);
-      assert.notEqual(fire(id, 2, stamp).status, 0);
-      assert.deepEqual(calls(id), ["codex"]);
-    } else {
-      assert.match(
-        run("status"),
-        id === "late" ? /late missed/ : /cancel prepared/,
-      );
-      assert.equal(existsSync(job(id, "calls.jsonl")), false);
-    }
-    assert.equal(existsSync(job("risk", "calls.jsonl")), false);
-  }
   mock(
     "codex",
     `if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi
@@ -271,4 +240,146 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   assert.match(run("next", "--run-included"), /review-required/);
   assert.deepEqual(calls("risk"), ["codex"]);
   assert.match(run("next", "--run-included"), /empty/);
+});
+
+test("supports 3-agent routing, glob scopes, sensitive path guards, screenshots, and apply", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const f of FACTORY_FILES)
+    copyFileSync(join(import.meta.dirname, f), join(dir, f));
+  const repo = join(dir, "repo");
+  mkdirSync(repo);
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q");
+  writeFileSync(join(repo, ".gitignore"), "apps/web/dist/\n");
+  writeFileSync(join(repo, "README.md"), "hello\n");
+  git("add", ".gitignore", "README.md");
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "-qm",
+    "base",
+  );
+  const base = git("rev-parse", "HEAD");
+  const mock = (name: string, s: string) =>
+    writeFileSync(join(dir, name), "#!/bin/sh\n" + s + "\n", { mode: 0o755 });
+  mock(
+    "npm",
+    `if [ "$1" = run ] && [ "$2" = build:web ]; then mkdir -p apps/web/dist && echo '<h1>Dark War</h1>' > apps/web/dist/index.html; fi`,
+  );
+  mock(
+    "agy",
+    `if [ "$1" = login ]; then echo "Signed in as test@example.invalid"; exit; fi
+ mkdir -p src/combat/sub
+ echo "export const kick = 1;" > src/combat/kick.ts
+ echo "export const jab = 2;" > src/combat/sub/jab.ts
+ echo '{"result":"Implemented combat moves","usage":{"promptTokenCount":80,"candidatesTokenCount":20}}'`,
+  );
+  mock(
+    "codex",
+    `if [ "$1" = login ]; then echo "Logged in using ChatGPT"; exit; fi
+ echo "$*" > codex-review-args
+ echo "No blockers found."
+ echo 'tokens used 19' >&2`,
+  );
+  const fakeBrowser = join(dir, "fake-browser");
+  writeFileSync(
+    fakeBrowser,
+    `#!/bin/sh
+out=""
+url=""
+for arg in "$@"; do
+  case "$arg" in
+    --screenshot=*) out="\${arg#--screenshot=}" ;;
+    http://*) url="$arg" ;;
+  esac
+done
+node -e 'fetch(process.argv[1]).then(r=>r.text()).then(t=>{ if(!t.includes("Dark War")) process.exit(3); })' "$url"
+printf '\\211PNG\\r\\n\\032\\nfake' > "$out"
+`,
+    { mode: 0o755 },
+  );
+  const cli = (...args: string[]) =>
+    spawnSync(process.execPath, ["factory.mts", ...args], {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        FACTORY_GEMINI_MODEL: "gemini-4-neon-medium",
+        FACTORY_BROWSER: fakeBrowser,
+        PATH: dir + ":" + process.env.PATH,
+      },
+    });
+  const run = (...a: string[]): string => {
+    const result = cli(...a);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  const job = (id: string, f: string) => join(dir, "runs", id, f);
+
+  run("new", "combat", repo, base, "Add combat prototype");
+  assert.notEqual(cli("approve", "combat", "**").status, 0);
+  assert.notEqual(
+    cli("approve", "combat", "src/combat/**", "--builder", "gemini", "--reviewer", "gemini")
+      .status,
+    0,
+  );
+  run(
+    "approve",
+    "combat",
+    "src/combat/**",
+    "--builder",
+    "gemini",
+    "--reviewer",
+    "codex",
+    "--screenshot",
+  );
+  run("next", "--run-included");
+
+  // Verify codex reviewed in read-only sandbox with valid reasoning effort flag
+  const codexReviewArgs = readFileSync(
+    job("combat", "codex-review-args"),
+    "utf8",
+  );
+  assert.match(codexReviewArgs, /--sandbox read-only/);
+  assert.match(codexReviewArgs, /-c model_reasoning_effort=low/);
+  assert.ok(existsSync(job("combat", "screenshots/web.png")));
+  const report = readFileSync(job("combat", "report.md"), "utf8");
+  assert.match(report, /Builder gemini · Reviewer codex/);
+  assert.match(report, /gemini build .* tokens 100/);
+  assert.match(report, /codex review .* tokens 19/);
+  assert.match(report, /Screenshot .*web\.png/);
+
+  // Sensitive file cannot slip through a directory glob
+  run("new", "sens", repo, base, "Sneak sensitive file");
+  run("approve", "sens", "src/combat/**", "--builder", "gemini");
+  mock(
+    "agy",
+    `if [ "$1" = login ]; then echo "Signed in as test@example.invalid"; exit; fi
+ mkdir -p src/combat
+ echo "bad" > src/combat/save-state.ts
+ echo '{"result":"done"}'`,
+  );
+  assert.match(cli("next", "--run-included").stderr, /out-of-scope/);
+
+  // Apply refuses dirty target repo, then applies cleanly once clean
+  writeFileSync(join(repo, "README.md"), "dirty\n");
+  assert.match(cli("apply", "combat").stderr, /uncommitted changes/);
+  git("checkout", "--", "README.md");
+  assert.match(run("apply", "combat"), /Applied verified patch/);
+  assert.equal(
+    readFileSync(join(repo, "src/combat/kick.ts"), "utf8"),
+    "export const kick = 1;\n",
+  );
+  assert.equal(
+    readFileSync(join(repo, "src/combat/sub/jab.ts"), "utf8"),
+    "export const jab = 2;\n",
+  );
+  // Apply refuses stale job after work tree is edited
+  writeFileSync(job("combat", "work/src/combat/kick.ts"), "edited\n");
+  assert.match(cli("apply", "combat").stderr, /verified and unchanged/);
 });

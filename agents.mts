@@ -3,6 +3,84 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 
+export type Provider = "codex" | "claude" | "gemini";
+export const PROVIDERS: readonly Provider[] = ["codex", "claude", "gemini"];
+
+export function isProvider(value: string): value is Provider {
+  return (PROVIDERS as readonly string[]).includes(value);
+}
+
+interface ParsedOutput {
+  text: string;
+  tokens: string;
+}
+
+function sumUsage(usage: Record<string, unknown>): number | undefined {
+  const direct =
+    typeof usage.total_tokens === "number"
+      ? usage.total_tokens
+      : typeof usage.totalTokens === "number"
+        ? usage.totalTokens
+        : undefined;
+  if (direct !== undefined) return direct;
+  const parts = [
+    usage.input_tokens,
+    usage.output_tokens,
+    usage.cache_creation_input_tokens,
+    usage.cache_read_input_tokens,
+    usage.promptTokens,
+    usage.completionTokens,
+    usage.promptTokenCount,
+    usage.candidatesTokenCount,
+  ].filter((n): n is number => typeof n === "number");
+  return parts.length ? parts.reduce((a, b) => a + b, 0) : undefined;
+}
+
+export function parseProviderOutput(
+  role: Provider,
+  stdout: string,
+  stderr: string,
+): ParsedOutput {
+  if (role === "codex") {
+    const tokens =
+      stderr.match(/tokens used\s+([\d,]+)\s*$/im)?.[1] ?? "unknown";
+    return { text: stdout, tokens };
+  }
+  const trimmed = stdout.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const data = JSON.parse(trimmed) as Record<string, unknown>;
+      const text =
+        typeof data.result === "string"
+          ? data.result
+          : typeof data.response === "string"
+            ? data.response
+            : typeof data.text === "string"
+              ? data.text
+              : typeof data.message === "string"
+                ? data.message
+                : stdout;
+      const usageObj =
+        (data.usage as Record<string, unknown> | undefined) ??
+        ((data.stats as Record<string, unknown> | undefined)?.tokens as
+          | Record<string, unknown>
+          | undefined) ??
+        (data.tokenUsage as Record<string, unknown> | undefined);
+      const total =
+        usageObj && typeof usageObj === "object"
+          ? sumUsage(usageObj)
+          : undefined;
+      return {
+        text,
+        tokens: total !== undefined ? String(total) : "unknown",
+      };
+    } catch {
+      // Fall through to plain text if provider returned non-JSON output.
+    }
+  }
+  return { text: stdout, tokens: "unknown" };
+}
+
 export function agent(
   dir: string,
   role: string,
@@ -10,11 +88,10 @@ export function agent(
   extra = "",
   builder = role === "codex",
 ): string {
+  if (!isProvider(role)) throw Error("Choose codex, claude or gemini.");
   const brief = readFileSync(join(dir, "brief.md"), "utf8") + "\n" + extra;
   const google = role === "gemini",
     claude = role === "claude";
-  if (!google && !claude && role !== "codex")
-    throw Error("Choose codex, claude or gemini.");
   const prompt = builder
     ? "Implement one scoped local change. Do not contact other agents, commit, push or deploy. Return changes and verification in 150 words.\n" +
       brief
@@ -51,25 +128,39 @@ export function agent(
         : ["login", "status"],
     { env, cwd: dir, encoding: "utf8", timeout: 15000 },
   );
-  if (
-    auth.status !== 0 ||
+  const authOk =
+    auth.status === 0 &&
     (claude
-      ? JSON.parse(auth.stdout).authMethod !== "claude.ai"
-      : !google && !/logged in using chatgpt/i.test(auth.stdout + auth.stderr))
-  )
+      ? (() => {
+          try {
+            return JSON.parse(auth.stdout).authMethod === "claude.ai";
+          } catch {
+            return false;
+          }
+        })()
+      : google
+        ? /signed in/i.test(auth.stdout + auth.stderr)
+        : /logged in using chatgpt/i.test(auth.stdout + auth.stderr));
+  if (!authOk)
     throw Error(
       "Subscription login not verified for " + cli + ". No job started.",
     );
   const flags = google
     ? [
         "--mode",
-        "plan",
+        builder ? "accept-edits" : "plan",
         "--sandbox",
         "--disable-slash-commands",
         "--model",
         model,
+        "--output-format",
+        "json",
+        "--print-timeout",
+        builder ? "15m" : "2m",
         "-p",
-        "Review the text supplied on stdin.",
+        builder
+          ? "Implement the instructions supplied on stdin."
+          : "Review the text supplied on stdin.",
       ]
     : claude
       ? [
@@ -78,6 +169,8 @@ export function agent(
           "sonnet",
           "--effort",
           "low",
+          "--output-format",
+          "json",
           "--tools",
           builder ? "Read,Glob,Grep,Edit,Write" : "",
           "--strict-mcp-config",
@@ -89,17 +182,22 @@ export function agent(
       : [
           "exec",
           "--ephemeral",
-          "--effort",
-          "low",
+          "-c",
+          "model_reasoning_effort=low",
           "--sandbox",
-          "workspace-write",
+          builder ? "workspace-write" : "read-only",
           "--ignore-user-config",
           "-",
         ];
   const start = Date.now();
   appendFileSync(
     join(dir, "calls.jsonl"),
-    JSON.stringify({ role, start, bytes: Buffer.byteLength(prompt) }) + "\n",
+    JSON.stringify({
+      role,
+      mode: builder ? "build" : "review",
+      start,
+      bytes: Buffer.byteLength(prompt),
+    }) + "\n",
   );
   const output = spawnSync(cli, flags, {
     env,
@@ -113,22 +211,26 @@ export function agent(
     join(dir, role + "-" + start + ".log"),
     [output.stdout, output.stderr, output.error?.message].join("\n"),
   );
-  const tokens =
-    output.stderr?.match(/tokens used\s+([\d,]+)\s*$/i)?.[1] ?? "unknown";
+  const parsed = parseProviderOutput(
+    role,
+    output.stdout ?? "",
+    output.stderr ?? "",
+  );
   appendFileSync(
     join(dir, "usage.log"),
     [
       role,
+      builder ? "build" : "review",
       start,
       Date.now() - start + "ms",
       "tokens",
-      tokens,
+      parsed.tokens,
       "exit",
       output.status ?? "interrupted",
     ].join(" ") + "\n",
   );
   if (output.status !== 0)
     throw Error("Provider stopped. Inspect the run log. No automatic retry.");
-  console.log(output.stdout);
-  return output.stdout;
+  console.log(parsed.text);
+  return parsed.text;
 }

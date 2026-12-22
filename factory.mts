@@ -1,14 +1,8 @@
 #!/usr/bin/env node
-/** Local jobs for trusted repositories. No daemon, push, merge, or unapproved model calls. */
-import {
-  digest,
-  schedule,
-  startTime,
-  removeSchedule,
-  startWindowMs,
-} from "./schedule.mts";
+/** Local jobs for trusted repositories. No daemon, push, merge, or automatic model calls. */
 import { issue, approve, next, executeJob } from "./queue.mts";
 import { agent } from "./agents.mts";
+import { captureScreenshot } from "./screenshot.mts";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -26,7 +20,7 @@ import { resolve, join } from "node:path";
 const root = join(import.meta.dirname, "runs");
 const [command, operand, ...args] = process.argv.slice(2);
 const usage =
-  "factory issue ID REPO NUMBER SCOPE | approve ID FILE... [--fix] [--review | --claude-builder] | schedule ID YYYY-MM-DDTHH:mm --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | review ID | agent ID codex|claude|gemini [--run-included]";
+  "factory issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder codex|claude|gemini] [--reviewer codex|claude|gemini] [--fix] [--screenshot] | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini [--run-included]";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -52,7 +46,7 @@ function snapshot(dir: string): string {
     if (existsSync(index)) unlinkSync(index);
   }
 }
-function main(): void {
+async function main(): Promise<void> {
   if (!command || command === "help") {
     console.log(usage);
     return;
@@ -68,15 +62,7 @@ function main(): void {
           ) && job.tree !== snapshot(join(root, name));
         console.log(
           name,
-          stale
-            ? "recheck"
-            : job.status === "scheduled"
-              ? (Date.now() >= job.at + startWindowMs
-                  ? "missed"
-                  : "scheduled") +
-                " " +
-                new Date(job.at).toLocaleString()
-              : job.status,
+          stale ? "recheck" : job.status,
           job.base.slice(0, 10),
           job.goal,
         );
@@ -107,6 +93,7 @@ function main(): void {
       git(source, "rev-parse", "--verify", base + "^{commit}") !== base
     )
       throw Error(usage);
+    const sourcePath = resolve(source);
     mkdirSync(root, { recursive: true });
     mkdirSync(dir);
     execFileSync("git", [
@@ -115,7 +102,7 @@ function main(): void {
       "--no-hardlinks",
       "--no-checkout",
       "--",
-      resolve(source),
+      sourcePath,
       cwd,
     ]);
     git(cwd, "switch", "--quiet", "-c", "factory/" + id, base);
@@ -123,7 +110,13 @@ function main(): void {
     writeFileSync(
       file,
       JSON.stringify(
-        { goal, base, issue: ticket?.url, status: "prepared" },
+        {
+          goal,
+          base,
+          source: sourcePath,
+          issue: ticket?.url,
+          status: "prepared",
+        },
         null,
         2,
       ),
@@ -152,15 +145,6 @@ function main(): void {
   }
   const job = JSON.parse(readFileSync(file, "utf8"));
   const brief = readFileSync(join(dir, "brief.md"), "utf8");
-  const fire = command === "fire";
-  if (fire) {
-    if (job.status !== "scheduled" || args[0] !== digest(job))
-      throw Error("Schedule changed or consumed.");
-    if (Date.now() < job.at) {
-      console.log(id, "waiting until", new Date(job.at).toString());
-      return;
-    }
-  }
   if (queued && operand !== "--run-included") {
     console.log(id, job.approval);
     return;
@@ -180,6 +164,50 @@ function main(): void {
     console.log(git(cwd, "diff", job.base, tree));
     return;
   }
+  if (command === "screenshot") {
+    if (args.length) throw Error(usage);
+    const out = await captureScreenshot(dir);
+    console.log(out);
+    return;
+  }
+  if (command === "apply") {
+    if (args.length > 1) throw Error(usage);
+    const verified = [
+      "checks-passed",
+      "ready-for-inspection",
+      "review-required",
+    ];
+    if (!verified.includes(job.status) || job.tree !== snapshot(dir))
+      throw Error(
+        "Job must be verified and unchanged before apply. Run check first.",
+      );
+    const target = resolve(args[0] ?? job.source ?? "");
+    if (!target || !existsSync(join(target, ".git")))
+      throw Error("Target repository not found. Pass REPO explicitly.");
+    if (git(target, "status", "--porcelain"))
+      throw Error(
+        "Target repository has uncommitted changes. Clean or stash before apply.",
+      );
+    const patch = execFileSync(
+      "git",
+      ["diff", "--binary", "--no-ext-diff", job.base, job.tree],
+      { cwd, maxBuffer: 16_000_000 },
+    );
+    if (!patch.length) throw Error("No changes to apply.");
+    const applied = spawnSync("git", ["apply", "--3way"], {
+      cwd: target,
+      input: patch,
+      encoding: "utf8",
+    });
+    if (applied.status !== 0)
+      throw Error(
+        "git apply --3way failed. Resolve or rebase manually:\n" +
+          (applied.stderr || applied.stdout),
+      );
+    console.log("Applied verified patch to", target);
+    console.log(git(target, "status", "--short"));
+    return;
+  }
   if (command === "agent" && args.length === 1) {
     agent(dir, args[0], false);
     return;
@@ -190,9 +218,6 @@ function main(): void {
     command === "check" && args.length === 1 && args[0] === "--skip-install";
   if (
     !queued &&
-    !fire &&
-    command !== "schedule" &&
-    command !== "cancel" &&
     !execute &&
     !(command === "check" && (args.length === 0 || skipInstall)) &&
     command !== "approve" &&
@@ -208,45 +233,6 @@ function main(): void {
   try {
     if (readFileSync(file, "utf8") !== JSON.stringify(job, null, 2))
       throw Error("Job changed. Retry.");
-    if (command === "schedule") {
-      if (
-        job.status !== "queued" ||
-        job.approval.builder !== "codex" ||
-        job.approval.fix ||
-        job.approval.review ||
-        args.length !== 2 ||
-        args[1] !== "--run-included"
-      )
-        throw Error(
-          "Schedule one queued Codex job with --run-included and no fix or review.",
-        );
-      job.at = startTime(args[0]);
-      save("scheduled");
-      try {
-        schedule(dir, digest(job), job.at);
-      } catch (error) {
-        delete job.at;
-        save("queued");
-        throw error;
-      }
-      console.log(id, "scheduled", new Date(job.at).toString());
-      return;
-    }
-    if (fire || command === "cancel") {
-      if (job.status !== "scheduled") throw Error("No pending schedule.");
-      const stamp = digest(job);
-      const missed = Date.now() >= job.at + startWindowMs;
-      delete job.at;
-      if (!fire || missed) delete job.approval;
-      save(!fire ? "prepared" : missed ? "missed" : "running");
-      removeSchedule(dir, stamp, !fire);
-      if (!fire) return;
-      if (missed) {
-        console.log(id, "missed start window");
-        return;
-      }
-    } else if (job.status === "scheduled")
-      throw Error("Cancel the schedule first.");
     if (command === "unqueue") {
       if (job.status !== "queued")
         throw Error("Only a queued job can be unqueued.");
@@ -331,8 +317,16 @@ function main(): void {
           "Source changed while checking. Inspect changes and rerun.",
         );
     };
-    if (queued || fire) {
-      executeJob(dir, job.approval, job.base, save, () => snapshot(dir), check);
+    if (queued) {
+      await executeJob(
+        dir,
+        job.approval,
+        job.base,
+        save,
+        () => snapshot(dir),
+        check,
+        () => captureScreenshot(dir),
+      );
       console.log(id, job.status, join(dir, "report.md"));
       return;
     }
@@ -350,7 +344,7 @@ function main(): void {
   }
 }
 try {
-  main();
+  await main();
 } catch (e) {
   console.error((e as Error).message);
   process.exitCode = 1;

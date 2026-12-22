@@ -2,7 +2,10 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { agent } from "./agents.mts";
+import { agent, isProvider, type Provider } from "./agents.mts";
+
+export const SENSITIVE_PATH =
+  /^(server|electron|src\/net)\/|save|checkpoint|serializ|src\/engine\/core\/game\.ts/;
 
 export function issue(
   source: string,
@@ -25,38 +28,94 @@ export interface Approval {
   brief: string;
   paths: string[];
   queued: number;
-  builder: "codex" | "claude";
+  builder: Provider;
+  reviewer?: Provider;
   fix: boolean;
   review: boolean;
+  screenshot?: boolean;
 }
+
+function isValidScopePattern(pattern: string): boolean {
+  if (pattern.endsWith("/**") || pattern.endsWith("/*")) {
+    const prefix = pattern.slice(0, pattern.lastIndexOf("/"));
+    return (
+      prefix.length > 0 &&
+      /^([\w.-]+\/)*[\w.-]+$/.test(prefix) &&
+      !prefix.split("/").some((x) => [".", "..", ".git"].includes(x))
+    );
+  }
+  return (
+    /^([\w.-]+\/)*[\w.-]+$/.test(pattern) &&
+    !pattern.split("/").some((x) => [".", "..", ".git"].includes(x))
+  );
+}
+
+export function matchesApprovedScope(file: string, patterns: string[]): boolean {
+  const sensitive = SENSITIVE_PATH.test(file);
+  for (const p of patterns) {
+    if (p === file) return true;
+    if (sensitive) continue;
+    if (p.endsWith("/**")) {
+      const prefix = p.slice(0, -2);
+      if (file.startsWith(prefix)) return true;
+    } else if (p.endsWith("/*")) {
+      const prefix = p.slice(0, -1);
+      if (file.startsWith(prefix) && !file.slice(prefix.length).includes("/"))
+        return true;
+    }
+  }
+  return false;
+}
+
 export function approve(brief: string, args: string[]): Approval {
-  const paths = args.filter((a) => !a.startsWith("--"));
-  if (
-    (args.includes("--claude-builder") && args.includes("--review")) ||
-    !paths.length ||
-    paths.some(
-      (p) =>
-        !/^([\w.-]+\/)*[\w.-]+$/.test(p) ||
-        p.split("/").some((x) => [".", "..", ".git"].includes(x)),
-    ) ||
-    args.some(
-      (a) =>
-        a.startsWith("--") &&
-        !["--fix", "--review", "--claude-builder"].includes(a),
-    )
-  )
+  const paths: string[] = [];
+  let builder: Provider = "codex";
+  let reviewer: Provider | undefined;
+  let fix = false;
+  let screenshot = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--fix") fix = true;
+    else if (a === "--screenshot") screenshot = true;
+    else if (a === "--claude-builder") builder = "claude";
+    else if (a === "--gemini-builder") builder = "gemini";
+    else if (a === "--review") reviewer = "claude";
+    else if (a === "--builder") {
+      const nextArg = args[++i];
+      if (!nextArg || !isProvider(nextArg))
+        throw Error("Expected --builder codex|claude|gemini.");
+      builder = nextArg;
+    } else if (a === "--reviewer") {
+      const nextArg = args[++i];
+      if (!nextArg || !isProvider(nextArg))
+        throw Error("Expected --reviewer codex|claude|gemini.");
+      reviewer = nextArg;
+    } else if (a.startsWith("--")) {
+      throw Error("Unknown approve flag: " + a);
+    } else {
+      paths.push(a);
+    }
+  }
+  if (reviewer && reviewer === builder)
     throw Error(
-      "Approve exact relative files. Claude cannot review its own work.",
+      "Approve exact files or scoped dir globs. Reviewer must differ from builder.",
+    );
+  if (!paths.length || paths.some((p) => !isValidScopePattern(p)))
+    throw Error(
+      "Approve exact relative files or scoped dir globs (e.g. src/dir/* or src/dir/**).",
     );
   return {
     brief,
-    builder: args.includes("--claude-builder") ? "claude" : "codex",
+    builder,
+    ...(reviewer ? { reviewer } : {}),
     paths,
     queued: Date.now(),
-    fix: args.includes("--fix"),
-    review: args.includes("--review"),
+    fix,
+    review: Boolean(reviewer),
+    ...(screenshot ? { screenshot } : {}),
   };
 }
+
 export function next(root: string): string | undefined {
   if (!existsSync(root)) return;
   return readdirSync(root)
@@ -71,14 +130,15 @@ export function next(root: string): string | undefined {
     .sort((a, b) => a.queued - b.queued)[0]?.id;
 }
 
-export function executeJob(
+export async function executeJob(
   dir: string,
   approval: Approval,
   base: string,
   save: (phase: string) => void,
   tree: () => string,
   check: () => void,
-): void {
+  capture?: () => Promise<string>,
+): Promise<void> {
   const cwd = join(dir, "work");
   const git = (...a: string[]) =>
     execFileSync("git", a, {
@@ -86,22 +146,26 @@ export function executeJob(
       encoding: "utf8",
       maxBuffer: 8000000,
     }).trimEnd();
+  const builder: Provider = approval.builder ?? "codex";
+  const reviewer: Provider | undefined =
+    approval.reviewer ?? (approval.review ? "claude" : undefined);
   const scope =
-    "Only edit these exact files: " +
+    "Only edit files matching: " +
     approval.paths.join(", ") +
-    ". The factory runs the full checks.";
+    ". Sensitive files require exact approval. The factory runs the full checks.";
   const start = Date.now();
   let calls = 0,
     summary = "",
     files: string[] = [],
-    review = "";
+    review = "",
+    screenshotPath = "";
   const report = (result: string): void =>
     writeFileSync(
       join(dir, "report.md"),
       [
         "# " + result,
         approval.brief,
-        "Builder " + (approval.builder ?? "codex"),
+        "Builder " + builder + (reviewer ? " · Reviewer " + reviewer : ""),
         existsSync(join(dir, "usage.log"))
           ? readFileSync(join(dir, "usage.log"), "utf8")
           : "Usage unknown",
@@ -109,6 +173,7 @@ export function executeJob(
           ? "Inspect local logs for the last attempted step."
           : "Factory checks passed (install, types, tests, desktop, web, whitespace). See checks.log.",
         "Files " + files.join(", "),
+        ...(screenshotPath ? ["Screenshot " + screenshotPath] : []),
         "Provider requests attempted " +
           calls +
           " · elapsed " +
@@ -132,13 +197,7 @@ export function executeJob(
     for (let attempt = 0; ; attempt++) {
       phase = attempt ? "correction" : "implementation";
       calls++;
-      summary = agent(
-        dir,
-        approval.builder ?? "codex",
-        true,
-        scope + correction,
-        true,
-      );
+      summary = agent(dir, builder, true, scope + correction, true);
       const revision = tree();
       files = git("diff", "--no-renames", "--name-only", "-z", base, revision)
         .split("\0")
@@ -146,7 +205,7 @@ export function executeJob(
       if (
         git("rev-parse", "HEAD") !== base ||
         !files.length ||
-        files.some((p) => !approval.paths.includes(p))
+        files.some((p) => !matchesApprovedScope(p, approval.paths))
       )
         throw Error(
           "Empty, committed or out-of-scope changes. Inspect locally.",
@@ -171,22 +230,26 @@ export function executeJob(
       }
     }
     const checkedTree = tree();
-    const risk = files.some((p) =>
-      /^(server|electron|src\/net)\/|save|checkpoint|serializ|src\/engine\/core\/game\.ts/.test(
-        p,
-      ),
-    );
-    const needsReview = risk || approval.review;
+    if (approval.screenshot && capture) {
+      phase = "screenshot";
+      screenshotPath = await capture();
+    }
+    const risk = files.some((p) => SENSITIVE_PATH.test(p));
+    const needsReview = risk || Boolean(reviewer);
     if (needsReview) {
       phase = "review";
       const diff = git("diff", "--no-ext-diff", base, checkedTree);
       writeFileSync(
         join(dir, "evidence.md"),
-        "Automated checks passed.\n" + diff,
+        [
+          "Automated checks passed.",
+          ...(screenshotPath ? ["Screenshot: " + screenshotPath] : []),
+          diff,
+        ].join("\n"),
       );
-      if (approval.review) {
+      if (reviewer) {
         calls++;
-        review = agent(dir, "claude", true);
+        review = agent(dir, reviewer, true, "", false);
       } else review = "Sensitive files changed. Independent review pending.";
     }
     if (tree() !== checkedTree) throw Error("Checkout changed during review.");
