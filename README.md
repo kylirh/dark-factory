@@ -102,3 +102,7 @@ The Dark War check sequence is `npm ci`, Prettier on changed supported source an
 - `calls.jsonl` records invocation starts and modes. `usage.log` records elapsed time, exit status and reported tokens parsed from each provider (`codex` stderr, `claude`/`agy` JSON usage) when available. Unknown usage stays unknown.
 
 Use trusted repositories only. File scope is checked **after** generation and before verification. A clone isolates Git history, but npm scripts and local processes can access the host. Do not place secrets in briefs or patches. Keep `runs/` private and remove old clones only after preserving the work. After a crash, confirm no worker is running before removing `runs/.checking`.
+
+## Morning briefing
+
+The local Codex scheduled check runs at 7 AM on this Mac. It uses `./briefing.mts` to find new builder launches in `runs/*/calls.jsonl`. Empty output means there is nothing to summarize. A cancelled batch, a login failure before launch, or a review alone does not count. A failed builder attempt counts. The helper makes no network calls. After preparing a report, the scheduled check passes the numeric `through` value back as the only argument to record progress in `runs/.briefed`. The schedule itself is device-specific and does not travel with the repository.

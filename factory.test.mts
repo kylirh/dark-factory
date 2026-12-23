@@ -482,3 +482,30 @@ printf '\\211PNG\\r\\n\\032\\nfake' > "$out"
   writeFileSync(job("combat", "work/src/combat/kick.ts"), "edited\n");
   assert.match(cli("apply", "combat").stderr, /verified and unchanged/);
 });
+
+import { briefing } from "./briefing.mts";
+test("briefing only reports new builder activity once", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "brief-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const job = join(root, "demo");
+  mkdirSync(job);
+  const state = (status: string) =>
+    writeFileSync(
+      join(job, "job.json"),
+      JSON.stringify({ goal: "test", status }),
+    );
+  state("scheduled");
+  writeFileSync(join(job, "morning.md"), "Cancelled");
+  assert.equal(briefing(root), "");
+  writeFileSync(join(job, "calls.jsonl"), '{"mode":"review","start":1}\n');
+  assert.equal(briefing(root), "");
+  writeFileSync(join(job, "calls.jsonl"), '{"mode":"build","start":2}\n');
+  state("blocked");
+  const data = JSON.parse(briefing(root));
+  assert.equal(data.jobs[0].status, "blocked");
+  briefing(root, String(data.through));
+  assert.equal(briefing(root), "");
+  writeFileSync(join(job, "calls.jsonl"), '{"mode":"build","start":3}\n');
+  state("ready-for-inspection");
+  assert.equal(JSON.parse(briefing(root)).through, 3);
+});
