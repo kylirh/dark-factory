@@ -78,6 +78,16 @@ Changes to GitHub workflows, server, networking, Electron, saves and selected en
 
 For Gemini (`agy`) builds or reviews, check `agy login --status` and `agy usage`, disable credit overages, and export `FACTORY_GEMINI_MODEL` with a Gemini ID from `agy models` (e.g. `gemini-4-neon-medium`). You can also preview a packet without running it via `./factory.mts agent docs-1 gemini`.
 
+## Subscription reserves
+
+Run `node quota.mts` to read current five-hour and weekly percentages without a generation request. Live builders, corrections and reviewers check their own provider again immediately before launch. The factory skips a provider with **30% or less weekly** or **under 20% five-hour** remaining, or with unavailable limits. It logs the decision in the job's `quota.jsonl`. Scheduled skips leave the other independent jobs eligible. A failed login or missing usage after a launch still stops the batch. Use a fresh job to retry skipped work.
+
+- Codex reads the ChatGPT account's Codex limits through its app server. The factory requires confirmation that no credits are available.
+- Claude Code uses its interactive `/usage` display through macOS Expect in the already trusted sibling Dark War directory. It requires usage credits to be off. A trust prompt, UI change or unavailable display can cause a skip.
+- Antigravity reads the Gemini Models group from `agy usage --json`. Factory sessions set `useG1Credits` to false.
+
+No automatic purchases, account changes or fallback providers. These are start checks. An active session or simultaneous personal use can cross a reserve. Keep account-level automatic reload disabled separately.
+
 ## Use fewer tokens
 
 For a small task, use the existing chat session or edit the isolated clone yourself. Skip approval and model execution entirely.
@@ -105,4 +115,4 @@ Use trusted repositories only. File scope is checked **after** generation and be
 
 ## Morning briefing
 
-The local Codex scheduled check runs at 7 AM on this Mac. It uses `./briefing.mts` to find new builder launches in `runs/*/calls.jsonl`. Empty output means there is nothing to summarize. A cancelled batch, a login failure before launch, or a review alone does not count. A failed builder attempt counts. The helper makes no network calls. After preparing a report, the scheduled check passes the numeric `through` value back as the only argument to record progress in `runs/.briefed`. The schedule itself is device-specific and does not travel with the repository.
+The local Codex scheduled check runs at 7 AM on this Mac. It uses `./briefing.mts` to find new builder launches in `runs/*/calls.jsonl`. Empty output means there is nothing to summarize. A cancelled batch, a login failure before launch, or a review alone does not count. A failed builder attempt counts. Only when there is new activity, the helper reads all three providers’ current balances for the report. An idle check and the acknowledgment use local files only. After preparing a report, the scheduled check passes the numeric `through` value back as the only argument to record progress in `runs/.briefed`. The schedule itself is device-specific and does not travel with the repository.

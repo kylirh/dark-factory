@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { QuotaSkip } from "./quota.mts";
 import { agent, isProvider, type Provider } from "./agents.mts";
 
 export const SENSITIVE_PATH =
@@ -200,7 +201,7 @@ export async function executeJob(
     for (let attempt = 0; ; attempt++) {
       phase = attempt ? "correction" : "implementation";
       calls++;
-      summary = agent(dir, builder, true, scope + correction, true);
+      summary = await agent(dir, builder, true, scope + correction, true);
       const revision = tree();
       files = git("diff", "--no-renames", "--name-only", "-z", base, revision)
         .split("\0")
@@ -252,7 +253,7 @@ export async function executeJob(
       );
       if (reviewer) {
         calls++;
-        review = agent(dir, reviewer, true, "", false);
+        review = await agent(dir, reviewer, true, "", false);
       } else review = "Sensitive files changed. Independent review pending.";
     }
     if (tree() !== checkedTree) throw Error("Checkout changed during review.");
@@ -260,6 +261,11 @@ export async function executeJob(
     save(result);
     report(result);
   } catch (e) {
+    if (e instanceof QuotaSkip && !existsSync(join(dir, "calls.jsonl"))) {
+      save("skipped");
+      writeFileSync(join(dir, "report.md"), "# " + e.message + "\n");
+      throw e;
+    }
     save("blocked");
     report("Blocked during " + phase + " — " + String(e));
     throw e;

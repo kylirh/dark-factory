@@ -7,6 +7,7 @@ import {
   writeFileSync,
   renameSync,
 } from "node:fs";
+import { balances } from "./quota.mts";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -69,5 +70,11 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   const result = briefing(join(import.meta.dirname, "runs"), process.argv[2]);
-  if (result) console.log(result);
+  if (result)
+    console.log(
+      JSON.stringify({
+        ...JSON.parse(result),
+        remainingPercent: await balances(),
+      }),
+    );
 }

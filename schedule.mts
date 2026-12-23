@@ -1,6 +1,7 @@
 /** One local calendar event for one immutable approval. No shell or polling. */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { QuotaSkip } from "./quota.mts";
 import { preflight } from "./agents.mts";
 import {
   readFileSync,
@@ -237,6 +238,14 @@ export async function overnight(
       try {
         await run(folder);
       } catch (e) {
+        if (
+          e instanceof QuotaSkip &&
+          !existsSync(join(folder, "calls.jsonl"))
+        ) {
+          notes.push(`- [${key}](../${key}/report.md) · ${e.message}`);
+          publish();
+          continue;
+        }
         stop = String(e);
       }
       const usage = join(folder, "usage.log");

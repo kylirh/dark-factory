@@ -1,4 +1,5 @@
 /** Temporary local repositories and CLI doubles only. No network or subscription needed. */
+import { parseBalance, reason } from "./quota.mts";
 import { digest } from "./schedule.mts";
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
@@ -15,6 +16,18 @@ import {
   existsSync,
 } from "node:fs";
 
+// Replace the CLI readers only in temporary copies. No access to real accounts.
+function mockBalance(dir: string): void {
+  const src = readFileSync(join(import.meta.dirname, "quota.mts"), "utf8");
+  writeFileSync(
+    join(dir, "quota.mts"),
+    src.slice(0, src.indexOf("async function codex(")) +
+      `
+ let n=0;
+ export async function balance(){return {weekly:process.env.TEST_LOW && n++===0?30:80,fiveHour:50};}
+ `,
+  );
+}
 const FACTORY_FILES = [
   "agents.mts",
   "factory.mts",
@@ -30,6 +43,7 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
   mkdirSync(repo);
   for (const f of FACTORY_FILES)
     copyFileSync(join(import.meta.dirname, f), join(dir, f));
+  mockBalance(dir);
   const git = (...a: string[]) =>
     execFileSync("git", a, { cwd: repo, encoding: "utf8" }).trim();
   git("init", "-q");
@@ -136,6 +150,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const f of FACTORY_FILES)
     copyFileSync(join(import.meta.dirname, f), join(dir, f));
+  mockBalance(dir);
   const repo = join(dir, "repo");
   mkdirSync(repo);
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
@@ -260,6 +275,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
           HOME: dir,
           PATH: dir + ":" + process.env.PATH,
           HOURS: String(hours),
+          TEST_LOW: id === "reserve" ? "1" : "",
         },
       },
     );
@@ -270,6 +286,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     .slice(0, 16);
   for (const id of [
     "night",
+    "reserve",
     "budget",
     "unknown",
     "late",
@@ -308,15 +325,24 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     if (id === "failed") writeFileSync(job(id, "fail"), "");
     if (id === "tamper") writeFileSync(job(id, "brief.md"), "edited");
     const result = fire(id, id === "late" ? 10 : 2);
-    assert.equal(result.status === 0, id === "night", result.stderr);
+    assert.equal(
+      result.status === 0,
+      id === "night" || id === "reserve",
+      result.stderr,
+    );
     assert.notEqual(fire(id, 2).status, 0);
     const report = readFileSync(job(id, "morning.md"), "utf8");
     if (id === "night") assert.match(report, /Known tokens 126/);
+    if (id === "reserve") {
+      assert.match(report, /Weekly reserve/);
+      assert.match(report, /Known tokens 84/);
+    }
     if (id === "unknown") assert.match(report, /Usage unavailable/);
     if (id === "budget") assert.match(report, /threshold reached/);
     for (const name of ids) {
       if (
         id === "night" ||
+        (id === "reserve" && name !== id) ||
         (name === id && ["failed", "budget", "unknown"].includes(id))
       )
         assert.deepEqual(calls(name), ["codex"]);
@@ -339,6 +365,7 @@ test("supports 3-agent routing, glob scopes, sensitive path guards, screenshots,
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const f of FACTORY_FILES)
     copyFileSync(join(import.meta.dirname, f), join(dir, f));
+  mockBalance(dir);
   const repo = join(dir, "repo");
   mkdirSync(repo);
   const git = (...args: string[]) =>
@@ -508,4 +535,66 @@ test("briefing only reports new builder activity once", (t) => {
   writeFileSync(join(job, "calls.jsonl"), '{"mode":"build","start":3}\n');
   state("ready-for-inspection");
   assert.equal(JSON.parse(briefing(root)).through, 3);
+});
+
+test("quota boundaries and provider formats fail closed", () => {
+  assert.match(reason(null)!, /unavailable/);
+  assert.match(reason({ weekly: 30, fiveHour: 100 })!, /reserve/);
+  assert.match(reason({ weekly: 80, fiveHour: 19.99 })!, /20%/);
+  assert.equal(reason({ weekly: 31, fiveHour: 20 }), undefined);
+  assert.deepEqual(
+    parseBalance(
+      "claude",
+      "Current session 3% used Current week (all models) 11% used Current week (all models) 12% used Usage credits are off",
+    ),
+    { weekly: 88, fiveHour: 97 },
+  );
+  assert.match(
+    reason(
+      parseBalance(
+        "claude",
+        "Current session 3% used Current week (all models) 11% used",
+      ),
+    )!,
+    /credits/,
+  );
+  assert.deepEqual(
+    parseBalance(
+      "codex",
+      JSON.stringify({
+        result: {
+          rateLimits: {
+            limitId: "codex",
+            credits: { hasCredits: false, unlimited: false },
+            primary: { windowDurationMins: 300, usedPercent: 10 },
+            secondary: { windowDurationMins: 10080, usedPercent: 38 },
+          },
+        },
+      }),
+    ),
+    { fiveHour: 90, weekly: 62 },
+  );
+  assert.deepEqual(
+    parseBalance(
+      "gemini",
+      JSON.stringify({
+        command: {
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  { id: "gemini-5h", remaining_fraction: 0.2 },
+                  { id: "gemini-weekly", remaining_fraction: 0.7 },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    ),
+    { fiveHour: 20, weekly: 70 },
+  );
+  for (const role of ["codex", "gemini", "claude"] as const)
+    assert.throws(() => parseBalance(role, "{}"));
 });

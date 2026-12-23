@@ -228,7 +228,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "agent" && args.length === 1) {
-    agent(dir, args[0], false);
+    await agent(dir, args[0], false);
     return;
   }
   const execute =
@@ -273,7 +273,7 @@ async function main(): Promise<void> {
       return;
     }
     if (execute) {
-      agent(dir, args[0], true);
+      await agent(dir, args[0], true);
       if (args[0] === "codex") save("needs-check");
       return;
     }
