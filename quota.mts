@@ -26,13 +26,20 @@ export function parseBalance(role: Provider, raw: string): Balance {
       if (!matches.length) throw Error("Missing Claude limit");
       return Math.max(...matches);
     };
-    if (/failedto(load|fetch)|couldnotload|errorfetching/.test(text))
+    if (
+      /failedto(load|fetch)|couldnotload|errorfetching|refreshingusage|loadingusagedata/.test(
+        text,
+      )
+    )
       throw Error("Usage failed");
     const result: Balance = {
       fiveHour: 100 - used("currentsession"),
       weekly: 100 - used("currentweek\\(allmodels\\)"),
     };
-    if (!text.includes("creditsareoff"))
+    if (
+      !text.includes("usagecreditsareoff") ||
+      /creditsare(on|enabled)/.test(text)
+    )
       result.hold = "Claude usage credits not confirmed off";
     return result;
   }
@@ -116,6 +123,8 @@ async function codex(env: NodeJS.ProcessEnv): Promise<string> {
 // Claude exposes /usage in its interactive UI. Never accept trust dialogs.
 const usageScreen = String.raw`
 set timeout 8
+set stty_init "rows 60 columns 132"
+log_user 0
 spawn -noecho claude --strict-mcp-config --setting-sources ""
 expect {
  "trust" {exit 1}
@@ -132,7 +141,18 @@ expect {
  eof {exit 1}
 }
 send -- "\r"
-after 4500
+# Consume incremental paints. A resize requests a complete, readable frame.
+expect -timeout 4 {
+ timeout {}
+ eof {exit 1}
+}
+log_user 1
+stty rows 62 columns 145 < $spawn_out(slave,name)
+expect -timeout 2 {
+ timeout {}
+ eof {exit 1}
+}
+log_user 0
 send -- "\033"
 after 200
 send -- "\003\003"

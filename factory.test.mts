@@ -189,6 +189,9 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   mock(
     "agy",
     `if [ "$1" = login ]; then echo "Signed in as test@example.invalid"; exit; fi
+ while [ "$#" -gt 0 ] && [ "$1" != "-p" ]; do shift; done
+ [ "$#" = 2 ] || exit 3
+ printf '%s' "$2" > review-input
  echo '{"result":"Automated checks passed","usage":{"promptTokenCount":50,"candidatesTokenCount":12}}'`,
   );
   const cli = (...args: string[]) =>
@@ -243,6 +246,10 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   assert.match(
     run("agent", "fix", "gemini", "--run-included"),
     /Automated checks passed/,
+  );
+  assert.equal(
+    readFileSync(job("fix", "review-input"), "utf8"),
+    run("agent", "fix", "gemini").slice(0, -1),
   );
   assert.match(
     readFileSync(job("fix", "usage.log"), "utf8"),
@@ -393,6 +400,9 @@ test("supports 3-agent routing, glob scopes, sensitive path guards, screenshots,
   mock(
     "agy",
     `if [ "$1" = login ]; then echo "Signed in as test@example.invalid"; exit; fi
+ while [ "$#" -gt 0 ] && [ "$1" != "-p" ]; do shift; done
+ [ "$#" = 2 ] || exit 3
+ printf '%s' "$2" > ../build-input
  mkdir -p src/combat/sub
  echo "export const kick = 1;" > src/combat/kick.ts
  echo "export const jab = 2;" > src/combat/sub/jab.ts
@@ -466,6 +476,12 @@ printf '\\211PNG\\r\\n\\032\\nfake' > "$out"
   );
   run("next", "--run-included");
 
+  const geminiPrompt = readFileSync(job("combat", "build-input"), "utf8");
+  assert.ok(
+    geminiPrompt.includes(readFileSync(job("combat", "brief.md"), "utf8")),
+  );
+  assert.match(geminiPrompt, /Shell commands .* unavailable/);
+  assert.match(geminiPrompt, /Only edit files matching: src\/combat\/\*\*/);
   // Verify codex reviewed in read-only sandbox with valid reasoning effort flag
   const codexReviewArgs = readFileSync(
     job("combat", "codex-review-args"),
@@ -479,6 +495,17 @@ printf '\\211PNG\\r\\n\\032\\nfake' > "$out"
   assert.match(report, /gemini build .* tokens 100/);
   assert.match(report, /codex review .* tokens 19/);
   assert.match(report, /Screenshot .*web\.png/);
+
+  run("new", "denied", repo, base, "Denied command");
+  run("approve", "denied", "result", "--builder", "gemini");
+  mock(
+    "agy",
+    `if [ "$1" = login ];then echo "Signed in as test@example.invalid";exit;fi
+  echo '{"status":"SUCCESS","response":"","denied_actions":[{"action":"command"}],"usage":{"total_tokens":35}}'`,
+  );
+  assert.match(cli("next", "--run-included").stderr, /denied tool request/);
+  assert.match(readFileSync(job("denied", "report.md"), "utf8"), /tokens 35/);
+  assert.equal(existsSync(job("denied", "checks.log")), false);
 
   // Sensitive file cannot slip through a directory glob
   run("new", "sens", repo, base, "Sneak sensitive file");
@@ -597,4 +624,29 @@ test("quota boundaries and provider formats fail closed", () => {
   );
   for (const role of ["codex", "gemini", "claude"] as const)
     assert.throws(() => parseBalance(role, "{}"));
+});
+
+test("Claude requires complete credit evidence from a settled screen", () => {
+  const limits = "Current session 13% used Current week (all models) 18% used ";
+  for (const label of [
+    "Usage creditsar off",
+    "Usage credits are on",
+    "Usage credits are off Usage credits are on",
+    "Other credits are off",
+  ]) {
+    assert.match(reason(parseBalance("claude", limits + label))!, /credits/);
+  }
+  assert.throws(() =>
+    parseBalance("claude", limits + "Usage credits are off Refreshing usage…"),
+  );
+  assert.throws(() =>
+    parseBalance(
+      "claude",
+      "Current sesion 0% used Current week (all models) 12% used Usage credits are off",
+    ),
+  );
+  assert.equal(
+    reason(parseBalance("claude", limits + "Usage\x1b[0mcredits are off")),
+    undefined,
+  );
 });

@@ -83,8 +83,8 @@ For Gemini (`agy`) builds or reviews, check `agy login --status` and `agy usage`
 Run `node quota.mts` to read current five-hour and weekly percentages without a generation request. Live builders, corrections and reviewers check their own provider again immediately before launch. The factory skips a provider with **30% or less weekly** or **under 20% five-hour** remaining, or with unavailable limits. It logs the decision in the job's `quota.jsonl`. Scheduled skips leave the other independent jobs eligible. A failed login or missing usage after a launch still stops the batch. Use a fresh job to retry skipped work.
 
 - Codex reads the ChatGPT account's Codex limits through its app server. The factory requires confirmation that no credits are available.
-- Claude Code uses its interactive `/usage` display through macOS Expect in the already trusted sibling Dark War directory. It requires usage credits to be off. A trust prompt, UI change or unavailable display can cause a skip.
-- Antigravity reads the Gemini Models group from `agy usage --json`. Factory sessions set `useG1Credits` to false.
+- Claude Code uses its interactive `/usage` display through macOS Expect in the already trusted sibling Dark War directory. The reader requests a full redraw after loading and requires explicit confirmation that usage credits are off. A trust prompt, UI change or unavailable display can cause a skip.
+- Antigravity reads the Gemini Models group from `agy usage --json`. Factory sessions set `useG1Credits` to false. The full builder or review prompt is passed as one `-p` argument. Local process listings may expose that argument, so keep secrets out of briefs and review evidence.
 
 No automatic purchases, account changes or fallback providers. These are start checks. An active session or simultaneous personal use can cross a reserve. Keep account-level automatic reload disabled separately.
 
