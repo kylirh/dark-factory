@@ -302,6 +302,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     "tamper",
   ]) {
     const ids = [id, id + "-b", id + "-c"];
+    if (id === "night") ids.push(id + "-d", id + "-e");
     mock(
       "codex",
       `if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi
@@ -325,6 +326,12 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     }
     assert.notEqual(cli("schedule", id, time, id, "--run-included").status, 0);
     assert.notEqual(cli("schedule", id, time).status, 0);
+    if (id === "night")
+      assert.match(
+        cli("schedule", id, time, ...ids.slice(1), "sixth", "--run-included")
+          .stderr,
+        /one to five/,
+      );
     run("schedule", id, time, ...ids.slice(1), "--run-included");
     assert.match(fire(id, 0).stdout, /waiting/);
     assert.notEqual(cli("check", id).status, 0);
@@ -339,7 +346,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     );
     assert.notEqual(fire(id, 2).status, 0);
     const report = readFileSync(job(id, "morning.md"), "utf8");
-    if (id === "night") assert.match(report, /Known tokens 126/);
+    if (id === "night") assert.match(report, /Known tokens 210/);
     if (id === "reserve") {
       assert.match(report, /Weekly reserve/);
       assert.match(report, /Known tokens 84/);

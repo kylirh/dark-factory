@@ -21,7 +21,7 @@ import { resolve, join } from "node:path";
 const root = join(import.meta.dirname, "runs");
 const [command, operand, ...args] = process.argv.slice(2);
 const usage =
-  "factory issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder codex|claude|gemini] [--reviewer codex|claude|gemini] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ID] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini [--run-included]";
+  "factory issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder codex|claude|gemini] [--reviewer codex|claude|gemini] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ...] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini [--run-included]";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd,

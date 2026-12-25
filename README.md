@@ -44,7 +44,7 @@ An empty queue exits without calling a provider. Each manual invocation handles 
 
 ## One overnight batch on macOS
 
-Choose one to three fresh, independently approved jobs with exact files. Each gets one builder, with no reviewer, correction or automatic retry. Use `--builder gemini` for Antigravity, `--builder claude` for Claude Code or `--builder codex` for Codex. The first job ID identifies the whole batch. The others run in the listed order, even if other jobs are queued.
+Choose one to five fresh, independently approved jobs with exact files. Each gets one builder, with no reviewer, correction or automatic retry. Use `--builder gemini` for Antigravity, `--builder claude` for Claude Code or `--builder codex` for Codex. The first job ID identifies the whole batch. The others run in the listed order, even if other jobs are queued.
 
 ```sh
 # Replace the IDs with your queued jobs. Choose a time 1 minute to 24 hours ahead.
@@ -58,7 +58,7 @@ cat runs/first/morning.md
 
 The factory checks CLI options and logins at scheduling and again at launch. A local LaunchAgent checks the time at login and at the scheduled minute. Keep the Mac signed in, awake, and the factory idle. A late start is allowed for eight hours. A busy lock prevents execution. Check the log and cancel any pending schedule before reapproving it.
 
-The batch stops on failure, unknown usage, or 50,000 reported tokens. This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Skipped jobs return to prepared and require approval again. The morning report links each attempted job to its checks and patch summary. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
+All five slots share one budget. The batch stops on failure, unknown usage, or 50,000 reported tokens. This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Skipped jobs return to prepared and require approval again. The morning report links each attempted job to its checks and patch summary. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
 
 ## Cost, scope and review controls
 
