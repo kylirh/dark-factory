@@ -58,7 +58,7 @@ cat runs/first/morning.md
 
 The factory checks CLI options and logins at scheduling and again at launch. A local LaunchAgent checks the time at login and at the scheduled minute. Keep the Mac signed in, awake, and the factory idle. A late start is allowed for eight hours. A busy lock prevents execution. Check the log and cancel any pending schedule before reapproving it.
 
-All five slots share one budget. The batch stops on failure, unknown usage, or 50,000 reported tokens. This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Skipped jobs return to prepared and require approval again. The morning report links each attempted job to its checks and patch summary. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
+All five slots share one budget. The batch stops on failure, unknown usage, or 50,000 reported tokens by default. For one batch, place `--tokens=N` immediately before `--run-included` when scheduling (1–125,000). This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Skipped jobs return to prepared and require approval again. The morning report links each attempted job to its checks and patch summary. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
 
 ## Cost, scope and review controls
 

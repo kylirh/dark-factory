@@ -134,11 +134,31 @@ export async function overnight(
     manifest = join(dir, "batch.json"),
     report = join(dir, "morning.md");
   const arming = command === "schedule";
-  const batch: { ids: string[]; at: number; hashes: string[]; model?: string } =
-    arming
-      ? { ids: [id, ...args.slice(1, -1)], at: startTime(args[0]), hashes: [] }
-      : JSON.parse(readFileSync(manifest, "utf8"));
-  const { ids, at } = batch;
+  const custom = arming && args.at(-2)?.startsWith("--tokens=");
+  const batch: {
+    ids: string[];
+    at: number;
+    hashes: string[];
+    model?: string;
+    tokenLimit?: number;
+  } = arming
+    ? {
+        ids: [id, ...args.slice(1, custom ? -2 : -1)],
+        at: startTime(args[0]),
+        hashes: [],
+        tokenLimit: custom
+          ? Number(args.at(-2)?.slice("--tokens=".length))
+          : 50000,
+      }
+    : JSON.parse(readFileSync(manifest, "utf8"));
+  const { ids, at, tokenLimit = 50000 } = batch;
+  if (
+    !Number.isSafeInteger(tokenLimit) ||
+    tokenLimit < 1 ||
+    tokenLimit > 125000
+  )
+    throw Error("Choose a token threshold from 1 to 125000.");
+  const limitLabel = tokenLimit.toLocaleString("en-US");
   const stamp = digest(batch);
   if (
     ids[0] !== id ||
@@ -204,10 +224,20 @@ export async function overnight(
     throw Error("Schedule already consumed.");
   const cancel = command === "cancel";
   if (!cancel && Date.now() < at) {
-    console.log(id, "waiting until", new Date(at).toString());
+    console.log(
+      id,
+      "waiting until",
+      new Date(at).toString(),
+      limitLabel,
+      "token threshold",
+    );
     return;
   }
-  const notes = ["# Overnight results", new Date().toString()];
+  const notes = [
+    "# Overnight results",
+    new Date().toString(),
+    "Token threshold " + limitLabel,
+  ];
   let total = 0,
     stop = cancel
       ? "Cancelled"
@@ -260,7 +290,8 @@ export async function overnight(
         `- [${key}](../${key}/report.md) · ${job.approval.builder} · ${result} · ${tokens ?? "unknown"} tokens · ${Math.round((Date.now() - start) / 1000)}s`,
       );
       if (!stop && !tokens) stop = "Usage unavailable. No further jobs.";
-      if (!stop && total >= 50000) stop = "50,000 token threshold reached.";
+      if (!stop && total >= tokenLimit)
+        stop = limitLabel + " token threshold reached.";
       publish();
     }
   } catch (e) {

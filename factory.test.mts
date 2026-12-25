@@ -295,6 +295,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     "night",
     "reserve",
     "budget",
+    "extended",
     "unknown",
     "late",
     "cancel",
@@ -309,7 +310,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     case "$*" in *--help*) exit;; esac
     cat > ../received
     echo change > result
-    echo 'tokens used ${id === "budget" ? "50,000" : id === "unknown" ? "unknown" : "42"}' >&2`,
+    echo 'tokens used ${id === "extended" ? "62,500" : id === "budget" ? "50,000" : id === "unknown" ? "unknown" : "42"}' >&2`,
     );
     for (const name of ids) {
       run(
@@ -332,7 +333,19 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
           .stderr,
         /one to five/,
       );
-    run("schedule", id, time, ...ids.slice(1), "--run-included");
+    if (id === "extended")
+      assert.notEqual(
+        cli("schedule", id, time, "--tokens=125001", "--run-included").status,
+        0,
+      );
+    run(
+      "schedule",
+      id,
+      time,
+      ...ids.slice(1),
+      ...(id === "extended" ? ["--tokens=125000"] : []),
+      "--run-included",
+    );
     assert.match(fire(id, 0).stdout, /waiting/);
     assert.notEqual(cli("check", id).status, 0);
     if (id === "cancel") run("cancel", id);
@@ -352,11 +365,14 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
       assert.match(report, /Known tokens 84/);
     }
     if (id === "unknown") assert.match(report, /Usage unavailable/);
-    if (id === "budget") assert.match(report, /threshold reached/);
+    if (id === "budget") assert.match(report, /50,000 token threshold reached/);
+    if (id === "extended")
+      assert.match(report, /125,000 token threshold reached/);
     for (const name of ids) {
       if (
         id === "night" ||
         (id === "reserve" && name !== id) ||
+        (id === "extended" && name !== ids[2]) ||
         (name === id && ["failed", "budget", "unknown"].includes(id))
       )
         assert.deepEqual(calls(name), ["codex"]);
