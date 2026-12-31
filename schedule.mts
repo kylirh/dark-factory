@@ -1,7 +1,10 @@
 /** One local calendar event for one immutable approval. No shell or polling. */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { isProvider, PROVIDERS, type Provider } from "./agents.mts";
 import { QuotaSkip } from "./quota.mts";
+import { VerificationError } from "./queue.mts";
+import type { RouteRestrictions } from "./routing.mts";
 
 import {
   readFileSync,
@@ -119,36 +122,135 @@ export function removeSchedule(
   if (cancel) execFileSync("launchctl", ["bootout", domain + "/" + label]);
 }
 
+interface Batch {
+  ids: string[];
+  at: number;
+  hashes: string[];
+  model?: string;
+  tokenLimit?: number;
+  resilient?: boolean;
+  exclude?: Provider[];
+}
+
+const PROVIDER_BIN: Record<Provider, string> = {
+  codex: "codex",
+  claude: "claude",
+  gemini: "agy",
+  grok: "grok",
+};
+
+function readUsage(folder: string): {
+  entries: { provider: Provider; tokens: number }[];
+  total: number;
+  unknown: boolean;
+  label: string;
+} {
+  const file = join(folder, "usage.log");
+  if (!existsSync(file))
+    return { entries: [], total: 0, unknown: true, label: "unknown" };
+  const lines = readFileSync(file, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length)
+    return { entries: [], total: 0, unknown: true, label: "unknown" };
+  const entries: { provider: Provider; tokens: number }[] = [];
+  let total = 0;
+  let unknown = false;
+  for (const line of lines) {
+    const match = line.match(
+      /^([a-z]+)\s+\S+\s+\S+\s+\S+\s+tokens\s+([0-9,]+|unknown)\s+exit\s+/i,
+    );
+    if (!match || !isProvider(match[1]) || match[2] === "unknown") {
+      unknown = true;
+      continue;
+    }
+    const tokens = Number(match[2].replaceAll(",", ""));
+    if (!Number.isFinite(tokens)) {
+      unknown = true;
+      continue;
+    }
+    entries.push({ provider: match[1], tokens });
+    total += tokens;
+  }
+  return {
+    entries,
+    total,
+    unknown,
+    label: unknown ? "unknown" : String(total),
+  };
+}
+
+function oneLine(value: unknown): string {
+  return String(value).replace(/\s+/g, " ").trim();
+}
+
 /** Called under the factory lock. Only explicitly named approvals may run. */
 export async function overnight(
   root: string,
   command: string,
   id: string,
   args: string[],
-  run: (dir: string) => Promise<void>,
+  run: (dir: string, restrictions?: RouteRestrictions) => Promise<void>,
 ): Promise<void> {
   const dir = join(root, id),
     manifest = join(dir, "batch.json"),
     report = join(dir, "morning.md");
   const arming = command === "schedule";
-  const custom = arming && args.at(-2)?.startsWith("--tokens=");
-  const batch: {
-    ids: string[];
-    at: number;
-    hashes: string[];
-    model?: string;
-    tokenLimit?: number;
-  } = arming
-    ? {
-        ids: [id, ...args.slice(1, custom ? -2 : -1)],
-        at: startTime(args[0]),
-        hashes: [],
-        tokenLimit: custom
-          ? Number(args.at(-2)?.slice("--tokens=".length))
-          : 50000,
+  let batch: Batch;
+  if (arming) {
+    if (args.at(-1) !== "--run-included")
+      throw Error("Confirm included usage with --run-included.");
+    const at = startTime(args[0]);
+    const extraIds: string[] = [];
+    const excludedSet = new Set<Provider>();
+    let resilient = false;
+    let tokenLimit = 50000;
+    let sawTokens = false;
+    for (const arg of args.slice(1, -1)) {
+      if (arg === "--resilient") {
+        resilient = true;
+      } else if (arg.startsWith("--exclude=")) {
+        const raw = arg.slice("--exclude=".length);
+        const names = raw.split(",");
+        if (!raw || names.some((name) => !isProvider(name)))
+          throw Error(
+            "Invalid excluded provider. Choose codex, claude, gemini or grok.",
+          );
+        for (const name of names) excludedSet.add(name as Provider);
+      } else if (arg.startsWith("--tokens=")) {
+        if (sawTokens) throw Error("Specify --tokens=N at most once.");
+        sawTokens = true;
+        const raw = arg.slice("--tokens=".length);
+        tokenLimit = /^\d+$/.test(raw) ? Number(raw) : NaN;
+      } else if (arg.startsWith("--")) {
+        throw Error("Unknown schedule flag: " + arg);
+      } else {
+        extraIds.push(arg);
       }
-    : JSON.parse(readFileSync(manifest, "utf8"));
+    }
+    const exclude = PROVIDERS.filter((provider) => excludedSet.has(provider));
+    batch = {
+      ids: [id, ...extraIds],
+      at,
+      hashes: [],
+      tokenLimit,
+      ...(resilient ? { resilient: true } : {}),
+      ...(exclude.length ? { exclude } : {}),
+    };
+  } else {
+    batch = JSON.parse(readFileSync(manifest, "utf8"));
+  }
   const { ids, at, tokenLimit = 50000 } = batch;
+  if (batch.resilient !== undefined && typeof batch.resilient !== "boolean")
+    throw Error("Invalid resilient setting in schedule.");
+  const resilient = Boolean(batch.resilient);
+  const exclude: Provider[] = batch.exclude ?? [];
+  if (
+    !Array.isArray(exclude) ||
+    exclude.some((p) => typeof p !== "string" || !isProvider(p))
+  )
+    throw Error("Invalid excluded provider in schedule.");
   if (
     !Number.isSafeInteger(tokenLimit) ||
     tokenLimit < 1 ||
@@ -176,8 +278,6 @@ export async function overnight(
     return { key, folder, job, write };
   });
   if (arming) {
-    if (args.at(-1) !== "--run-included")
-      throw Error("Confirm included usage with --run-included.");
     const bins = new Set<string>();
     for (const { job, folder } of jobs) {
       const a = job.approval;
@@ -195,7 +295,9 @@ export async function overnight(
           "Use fresh, queued, exact-file jobs without review or correction.",
         );
     }
-    for (const bin of ["codex", "claude", "agy", "grok"]) {
+    for (const provider of PROVIDERS) {
+      if (exclude.includes(provider)) continue;
+      const bin = PROVIDER_BIN[provider];
       try {
         execFileSync("which", [bin], { stdio: "ignore" });
         bins.add(bin);
@@ -230,27 +332,75 @@ export async function overnight(
       "waiting until",
       new Date(at).toString(),
       limitLabel,
-      "token threshold",
+      resilient ? "per-provider token threshold" : "token threshold",
     );
     return;
   }
   const notes = [
     "# Overnight results",
     new Date().toString(),
-    "Token threshold " + limitLabel,
+    (resilient
+      ? "Mode resilient · Per-provider token threshold " + limitLabel
+      : "Token threshold " + limitLabel) +
+      (exclude.length ? " · excluded: " + exclude.join(", ") : ""),
   ];
+  const providerTokens: Partial<Record<Provider, number>> = {};
+  const holds = new Set<string>(
+    exclude.map((provider) => provider + ": Excluded for this batch"),
+  );
+  const reviewNeeds: string[] = [];
   let total = 0,
     stop = cancel
       ? "Cancelled"
       : Date.now() >= at + startWindowMs
         ? "Missed start window"
         : "";
-  const publish = () =>
-    writeFileSync(
-      report,
-      [...notes, "Known tokens " + total, stop || "Complete"].join("\n\n") +
-        "\n",
-    );
+  const currentRestrictions = (): RouteRestrictions | undefined => {
+    const blocked: Partial<Record<Provider, string>> = {};
+    for (const provider of exclude)
+      blocked[provider] = "Excluded for this batch";
+    if (resilient) {
+      for (const provider of PROVIDERS) {
+        if (blocked[provider]) continue;
+        const used = providerTokens[provider] ?? 0;
+        if (used >= tokenLimit) {
+          const msg = `Batch provider token threshold reached (${used.toLocaleString("en-US")}/${limitLabel})`;
+          blocked[provider] = msg;
+          holds.add(provider + ": " + msg);
+        }
+      }
+    }
+    return Object.keys(blocked).length ? { exclude: blocked } : undefined;
+  };
+  const publish = () => {
+    const providerLines = PROVIDERS.flatMap((provider) => {
+      const used = providerTokens[provider] ?? 0;
+      const isExcluded = exclude.includes(provider);
+      const isRetired = resilient && !isExcluded && used >= tokenLimit;
+      if (!used && !isExcluded) return [];
+      const tag = isExcluded
+        ? " (excluded)"
+        : isRetired
+          ? " (threshold reached)"
+          : "";
+      return [`- ${provider}: ${used} tokens${tag}`];
+    });
+    const sections = [
+      ...notes,
+      "Known tokens " + total,
+      ...(providerLines.length
+        ? ["## Tokens per provider\n" + providerLines.join("\n")]
+        : []),
+      ...(holds.size
+        ? ["## Holds\n" + [...holds].map((h) => "- " + h).join("\n")]
+        : []),
+      ...(reviewNeeds.length
+        ? ["## Review needs\n" + reviewNeeds.map((r) => "- " + r).join("\n")]
+        : []),
+      stop || "Complete",
+    ];
+    writeFileSync(report, sections.join("\n\n") + "\n");
+  };
   try {
     removeSchedule(dir, stamp, cancel);
     if (!stop) {
@@ -262,37 +412,106 @@ export async function overnight(
     }
     for (const { key, folder, job, write } of jobs) {
       if (stop) break;
+      if (
+        job.status !== "scheduled" ||
+        existsSync(join(folder, "calls.jsonl"))
+      ) {
+        stop =
+          "Job " +
+          key +
+          " already started. Stopping to avoid duplicate execution.";
+        break;
+      }
       const start = Date.now();
+      const restrictions = currentRestrictions();
       write("running");
+      let jobError: unknown;
       try {
-        await run(folder);
+        await run(folder, restrictions);
       } catch (e) {
         if (
           e instanceof QuotaSkip &&
           !existsSync(join(folder, "calls.jsonl"))
         ) {
-          notes.push(`- [${key}](../${key}/report.md) · ${e.message}`);
+          const routingFile = join(folder, "routing.json");
+          if (existsSync(routingFile)) {
+            const decision = JSON.parse(readFileSync(routingFile, "utf8"));
+            for (const item of decision.excluded ?? []) holds.add(item);
+          }
+          holds.add(oneLine(e.message));
+          notes.push(
+            `- [${key}](../${key}/report.md) · skipped · ${oneLine(e.message)}`,
+          );
+          reviewNeeds.push(`${key}: skipped (${oneLine(e.message)})`);
           publish();
           continue;
         }
-        stop = String(e);
+        jobError = e;
       }
-      const usage = join(folder, "usage.log");
-      const tokens = existsSync(usage)
-        ? readFileSync(usage, "utf8").match(/ tokens ([0-9,]+) exit /)?.[1]
-        : undefined;
-      if (tokens) total += Number(tokens.replaceAll(",", ""));
+      const ranProvider = existsSync(join(folder, "calls.jsonl"));
+      const usageInfo = ranProvider ? readUsage(folder) : undefined;
+      if (usageInfo) {
+        for (const entry of usageInfo.entries) {
+          total += entry.tokens;
+          providerTokens[entry.provider] =
+            (providerTokens[entry.provider] ?? 0) + entry.tokens;
+          if (resilient && providerTokens[entry.provider]! >= tokenLimit) {
+            const used = providerTokens[entry.provider]!;
+            holds.add(
+              `${entry.provider}: Batch provider token threshold reached (${used.toLocaleString("en-US")}/${limitLabel})`,
+            );
+          }
+        }
+      }
       const result = JSON.parse(
         readFileSync(join(folder, "job.json"), "utf8"),
       ).status;
-      const choice = JSON.parse(
-        readFileSync(join(folder, "routing.json"), "utf8"),
-      ).selected;
+      const routingFile = join(folder, "routing.json");
+      const decision = existsSync(routingFile)
+        ? JSON.parse(readFileSync(routingFile, "utf8"))
+        : undefined;
+      for (const item of decision?.excluded ?? []) holds.add(item);
+      const choice = decision?.selected;
+      const tokenText = ranProvider
+        ? (usageInfo?.label ?? "unknown")
+        : "0";
+      const elapsed = Math.round((Date.now() - start) / 1000);
+      const suffix = jobError
+        ? " · " + oneLine(jobError)
+        : result === "review-required"
+          ? " · needs review"
+          : "";
       notes.push(
-        `- [${key}](../${key}/report.md) · ${choice.provider} ${choice.model} · ${result} · ${tokens ?? "unknown"} tokens · ${Math.round((Date.now() - start) / 1000)}s`,
+        choice
+          ? `- [${key}](../${key}/report.md) · ${choice.provider} ${choice.model} · ${result} · ${tokenText} tokens · ${elapsed}s${suffix}`
+          : `- [${key}](../${key}/report.md) · ${result} · ${tokenText} tokens · ${elapsed}s${suffix}`,
       );
-      if (!stop && !tokens) stop = "Usage unavailable. No further jobs.";
-      if (!stop && total >= tokenLimit)
+      if (result === "review-required")
+        reviewNeeds.push(`${key}: review-required (sensitive files changed)`);
+      else if (result === "blocked" || jobError)
+        reviewNeeds.push(
+          `${key}: ${result}${jobError ? " (" + oneLine(jobError) + ")" : ""}`,
+        );
+      else if (result === "ready-for-inspection")
+        reviewNeeds.push(
+          `${key}: ready-for-inspection (inspect diff before apply)`,
+        );
+      if (jobError) {
+        const isolated =
+          resilient &&
+          jobError instanceof VerificationError &&
+          Boolean(usageInfo) &&
+          !usageInfo!.unknown;
+        if (!isolated) {
+          stop =
+            usageInfo?.unknown && jobError instanceof VerificationError
+              ? "Usage unavailable after verification failure. No further jobs."
+              : String(jobError);
+        }
+      }
+      if (!stop && ranProvider && (!usageInfo || usageInfo.unknown))
+        stop = "Usage unavailable. No further jobs.";
+      if (!stop && !resilient && total >= tokenLimit)
         stop = limitLabel + " token threshold reached.";
       publish();
     }
@@ -303,9 +522,15 @@ export async function overnight(
       if (job.status !== "scheduled") continue;
       delete job.at;
       delete job.batch;
-      delete job.approval;
-      write("prepared");
-      notes.push("- " + key + " skipped");
+      if (resilient) {
+        write("queued");
+        notes.push("- " + key + " queued (unstarted)");
+        reviewNeeds.push(`${key}: queued (unstarted after batch stop)`);
+      } else {
+        delete job.approval;
+        write("prepared");
+        notes.push("- " + key + " skipped");
+      }
     }
     publish();
   }

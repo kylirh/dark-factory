@@ -15,6 +15,9 @@ export type Health = {
   remaining: Balance | null;
   hold?: string;
 };
+export interface RouteRestrictions {
+  exclude?: Partial<Record<Provider, string>>;
+}
 type Sample = Model & {
   task: string;
   ok: boolean;
@@ -119,7 +122,9 @@ export function rank(
   health: Health[],
   samples: Sample[] = [],
   load = recent(samples),
+  restrictions?: RouteRestrictions,
 ) {
+  const blocked = restrictions?.exclude ?? {};
   const task = classify(a),
     strategy = a.strategy ?? "balanced";
   const floor = task === "complex" ? 2 : task === "standard" ? 1 : 0;
@@ -132,9 +137,10 @@ export function rank(
   const choices = health
     .flatMap((h) => {
       const b = h.remaining;
+      const hold = blocked[h.provider] ?? h.hold;
       if (
         !b ||
-        h.hold ||
+        hold ||
         reason(b) ||
         h.provider === a.reviewer ||
         (a.builder !== "auto" && a.builder !== h.provider)
@@ -204,6 +210,19 @@ export function rank(
         .filter((c) => c.tier === best.tier && best.score - c.score <= 12.5)
         .sort((x, y) => x.recentJobs - y.recentJobs || y.score - x.score)[0]
     : best;
+  const excluded: string[] = [];
+  const seen = new Set<Provider>();
+  for (const h of health) {
+    const hold = blocked[h.provider] ?? h.hold;
+    if (hold) {
+      excluded.push(h.provider + ": " + hold);
+      seen.add(h.provider);
+    }
+  }
+  for (const provider of PROVIDERS) {
+    if (blocked[provider] && !seen.has(provider))
+      excluded.push(provider + ": " + blocked[provider]);
+  }
   return {
     task,
     strategy,
@@ -214,9 +233,7 @@ export function rank(
         ? "Lower recent workload among comparable models"
         : "Highest eligible score",
     choices,
-    excluded: health
-      .filter((h) => h.hold)
-      .map((h) => h.provider + ": " + h.hold),
+    excluded,
   };
 }
 
@@ -252,12 +269,20 @@ export async function preview(root: string, approvals: Approval[]) {
   );
 }
 
-export async function route(dir: string, a: Approval) {
+export async function route(
+  dir: string,
+  a: Approval,
+  restrictions?: RouteRestrictions,
+) {
   const history = historyFor(join(dir, ".."));
+  const blocked = restrictions?.exclude ?? {};
   const roles = PROVIDERS.filter(
-    (p) => (a.builder === "auto" || a.builder === p) && p !== a.reviewer,
+    (p) =>
+      !blocked[p] &&
+      (a.builder === "auto" || a.builder === p) &&
+      p !== a.reviewer,
   );
-  return rank(a, await discover(dir, roles), history);
+  return rank(a, await discover(dir, roles), history, undefined, restrictions);
 }
 
 export function record(dir: string, event: object) {

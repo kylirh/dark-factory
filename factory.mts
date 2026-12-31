@@ -1,7 +1,20 @@
 #!/usr/bin/env node
 /** Local jobs for trusted repositories. No daemon, push, merge, or unapproved model calls. */
-import { issue, approve, pending, next, executeJob } from "./queue.mts";
-import { discover, preview, route, record } from "./routing.mts";
+import {
+  issue,
+  approve,
+  pending,
+  next,
+  executeJob,
+  VerificationError,
+} from "./queue.mts";
+import {
+  discover,
+  preview,
+  route,
+  record,
+  type RouteRestrictions,
+} from "./routing.mts";
 import { overnight } from "./schedule.mts";
 import { agent } from "./agents.mts";
 import { captureScreenshot } from "./screenshot.mts";
@@ -22,7 +35,7 @@ import { resolve, join } from "node:path";
 const root = join(import.meta.dirname, "runs");
 const [command, operand, ...args] = process.argv.slice(2);
 const usage =
-  "factory doctor | plan | explain ID | issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder auto|codex|claude|gemini|grok] [--model ID] [--strategy economy|balanced|quality] [--reviewer codex|claude|gemini|grok] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ...] [--tokens=N] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini|grok [--run-included]";
+  "factory doctor | plan | explain ID | issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder auto|codex|claude|gemini|grok] [--model ID] [--strategy economy|balanced|quality] [--reviewer codex|claude|gemini|grok] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ...] [--resilient] [--exclude=PROVIDER[,...]] [--tokens=N] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini|grok [--run-included]";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -121,8 +134,8 @@ async function main(): Promise<void> {
     const lock = join(root, ".checking");
     closeSync(openSync(lock, "wx"));
     try {
-      await overnight(root, command, id, args, async (folder) =>
-        runVerified(folder, true, false),
+      await overnight(root, command, id, args, async (folder, restrictions) =>
+        runVerified(folder, true, false, restrictions),
       );
     } finally {
       unlinkSync(lock);
@@ -323,6 +336,7 @@ async function runVerified(
   dir: string,
   queued: boolean,
   skipInstall: boolean,
+  restrictions?: RouteRestrictions,
 ): Promise<void> {
   const file = join(dir, "job.json"),
     cwd = join(dir, "work");
@@ -367,6 +381,14 @@ async function runVerified(
         .filter((p) => /\.(ts|js|mjs|css|ya?ml|json)$/.test(p));
       const fd = openSync(log, "w");
       try {
+        const isIsolatedVerification = (parts: string[]): boolean =>
+          (parts[0] === "npm" &&
+            (parts[1] === "test" ||
+              (parts[1] === "run" &&
+                ["type-check", "build:ts", "build:web"].includes(parts[2])))) ||
+          (parts[0].endsWith("/node_modules/.bin/prettier") &&
+            (parts[1] === "--write" || parts[1] === "--check")) ||
+          (parts[0] === "git" && parts[1] === "diff" && parts[2] === "--check");
         const step = (...parts: string[]): void => {
           console.log(parts.join(" "));
           const start = Date.now();
@@ -383,8 +405,11 @@ async function runVerified(
               status: result.status,
             }) + "\n",
           );
-          if (result.status !== 0)
-            throw Error("Stopped at " + parts.join(" ") + ". See " + log);
+          if (result.status !== 0) {
+            const msg = "Stopped at " + parts.join(" ") + ". See " + log;
+            if (isIsolatedVerification(parts)) throw new VerificationError(msg);
+            throw Error(msg);
+          }
         };
         if (!reuseInstall) step("npm", "ci");
         if (formatted.length && existsSync(join(cwd, "package.json"))) {
@@ -438,6 +463,7 @@ async function runVerified(
         () => snapshot(dir),
         check,
         () => captureScreenshot(dir),
+        restrictions,
       );
       console.log(job.status, join(dir, "report.md"));
       return;

@@ -81,7 +81,20 @@ cat runs/first/morning.md
 
 The factory records CLI search paths at scheduling and checks CLI options and logins for each job at execution. A local LaunchAgent checks the time at login and at the scheduled minute. Keep the Mac signed in, awake, and the factory idle. A late start is allowed for eight hours. A busy lock prevents execution. Check the log and cancel any pending schedule before reapproving it.
 
-All ten slots share one budget. The batch stops on failure, unknown usage, or 50,000 reported tokens by default. For one batch, place `--tokens=N` immediately before `--run-included` when scheduling (1–125,000). This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Jobs left unstarted by a batch stop return to prepared. Quota skips are marked skipped. The morning report links each attempted job to its checks and patch summary. For model selection details, inspect `runs/<id>/routing.json`. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
+All ten slots share one budget by default. Standard batches stop on failure, unknown usage, or 50,000 reported tokens. Place `--tokens=N` before `--run-included` when scheduling (1–125,000). This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Jobs left unstarted by a standard batch stop return to `prepared`. Quota skips are marked `skipped`.
+
+For opt-in resilient multi-provider batches (still bounded to 1–10 independent approved jobs, with no automatic retries, paid fallback, auto-apply or auto-merge), pass `--resilient` and optional `--exclude=PROVIDER[,...]` before `--run-included`:
+
+```sh
+./factory.mts schedule first "$(date -v+1H +%Y-%m-%dT%H:%M)" second third \
+  --resilient --exclude=codex --tokens=125000 --run-included
+```
+
+- `--exclude=PROVIDER[,...]` validates provider names (`codex`, `claude`, `gemini`, `grok`), persists them in the hashed `batch.json` manifest without modifying `job.json` approvals, and excludes them from discovery and selection even for manual provider or model pins.
+- In `--resilient` mode, `--tokens=N` (default 50,000, max 125,000) is a soft **per-provider** threshold with no additional shared cap. Reported usage counts even for failed jobs. When a provider reaches its threshold, it is retired for subsequent jobs and routing recomputes the best remaining eligible match with live quota checks.
+- Resilient batches continue after isolated verification failures with known usage (`npm test`, `type-check`, `build:ts`, `build:web`, formatting) or when no eligible provider is available. They stop on unknown usage, integrity, billing, install, scope, or provider errors, leaving unstarted jobs `queued` (with approvals intact) to avoid duplicate execution.
+
+The morning report (`runs/<first>/morning.md`) records outcomes, total tokens overall and per provider, holds, and review needs even when jobs fail. `briefing.mts` includes relevant blocked, skipped, and unstarted sibling batch context when reporting new builder activity. For model selection details, inspect `runs/<id>/routing.json`. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
 
 ## Cost, scope and review controls
 

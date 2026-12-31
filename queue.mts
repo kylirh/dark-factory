@@ -2,9 +2,16 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { route, record, type Strategy } from "./routing.mts";
+import {
+  route,
+  record,
+  type Strategy,
+  type RouteRestrictions,
+} from "./routing.mts";
 import { QuotaSkip } from "./quota.mts";
 import { agent, isProvider, type Provider } from "./agents.mts";
+
+export class VerificationError extends Error {}
 
 export const SENSITIVE_PATH =
   /^(server|electron|src\/net|\.github\/workflows)\/|save|checkpoint|serializ|src\/engine\/core\/game\.ts/;
@@ -168,6 +175,7 @@ export async function executeJob(
   tree: () => string,
   check: () => void,
   capture?: () => Promise<string>,
+  restrictions?: RouteRestrictions,
 ): Promise<void> {
   const cwd = join(dir, "work");
   const git = (...a: string[]) =>
@@ -235,7 +243,7 @@ export async function executeJob(
       tree() !== git("rev-parse", base + "^{tree}")
     )
       throw Error("Brief or checkout changed after approval.");
-    const decision = await route(dir, approval);
+    const decision = await route(dir, approval, restrictions);
     writeFileSync(join(dir, "routing.json"), JSON.stringify(decision, null, 2));
     selected = decision.selected;
     if (!selected)

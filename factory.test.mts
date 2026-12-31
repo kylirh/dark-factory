@@ -929,3 +929,362 @@ test("balanced projection spreads comparable work, preserving pins, fit and hold
   health[2].remaining = null;
   assert.equal(rank(a, health).selected, undefined);
 });
+
+test("runtime routing exclusions block providers even for manual pins", () => {
+  const health: Health[] = [
+    {
+      provider: "codex",
+      remaining: { weekly: 95, fiveHour: 95 },
+      models: [{ model: "gpt-test-astra", provider: "codex", tier: 1 }],
+    },
+    {
+      provider: "claude",
+      remaining: { weekly: 90, fiveHour: 95 },
+      models: [{ model: "sonnet", provider: "claude", tier: 1 }],
+    },
+    {
+      provider: "gemini",
+      remaining: { weekly: 85, fiveHour: 95 },
+      models: [{ model: "gemini-test-medium", provider: "gemini", tier: 1 }],
+    },
+  ];
+  const restrictions = { exclude: { codex: "Excluded for this batch" } };
+  const autoDecision = rank(
+    approve("Feature", ["a.ts"]),
+    health,
+    [],
+    {},
+    restrictions,
+  );
+  assert.equal(autoDecision.selected?.provider, "claude");
+  assert.ok(
+    autoDecision.excluded.includes("codex: Excluded for this batch"),
+  );
+  const pinnedBuilder = rank(
+    approve("Feature", ["a.ts", "--builder", "codex"]),
+    health,
+    [],
+    {},
+    restrictions,
+  );
+  assert.equal(pinnedBuilder.selected, undefined);
+  assert.ok(
+    pinnedBuilder.excluded.includes("codex: Excluded for this batch"),
+  );
+  const pinnedModel = rank(
+    approve("Feature", ["a.ts", "--model", "gpt-test-astra"]),
+    health.slice(1),
+    [],
+    {},
+    restrictions,
+  );
+  assert.equal(pinnedModel.selected, undefined);
+  assert.ok(pinnedModel.excluded.includes("codex: Excluded for this batch"));
+});
+
+test("resilient schedule handles exclusions, per-provider rollover, isolated verification failures, unsafe stops and briefing", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "resilient-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const f of FACTORY_FILES)
+    copyFileSync(join(import.meta.dirname, f), join(dir, f));
+  mockBalance(dir);
+  const repo = join(dir, "repo");
+  mkdirSync(repo);
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "-qm",
+    "base",
+    "--allow-empty",
+  );
+  const base = git("rev-parse", "HEAD");
+  const codexLog = join(dir, "codex-touched");
+  const mock = (name: string, body: string) =>
+    writeFileSync(join(dir, name), "#!/bin/sh\n" + body + "\n", {
+      mode: 0o755,
+    });
+  mock("plutil", "cat");
+  mock("launchctl", "exit 0");
+  mock("grok", "exit 1");
+  mock("codex", `echo touched >> "${codexLog}"\nexit 1`);
+  mock(
+    "claude",
+    `if [ "$1" = auth ]; then echo '{"authMethod":"claude.ai"}'; exit; fi
+if [ "$1" = --help ]; then echo "--model --effort --output-format --tools --strict-mcp-config --setting-sources --no-session-persistence --permission-mode"; exit; fi
+if [ -f ../sensitive ]; then mkdir -p server && echo change > server/game.ts; else echo change > result; fi
+if [ -f ../unknown ]; then echo '{"result":"ok"}'; exit; fi
+tokens=$(cat ../tokens 2>/dev/null || echo 30000)
+echo "{\\"result\\":\\"ok\\",\\"usage\\":{\\"input_tokens\\":$tokens,\\"output_tokens\\":0}}"`,
+  );
+  mock(
+    "agy",
+    `if [ "$1" = models ]; then echo "gemini-test-medium"; echo "gemini-test-high"; exit; fi
+if [ "$1" = login ]; then echo "Signed in as test@example.invalid"; exit; fi
+if [ "$1" = --help ]; then echo "--model --settings --mode --sandbox --disable-slash-commands --output-format --print-timeout"; exit; fi
+if [ -f ../sensitive ]; then mkdir -p server && echo change > server/game.ts; else echo change > result; fi
+if [ -f ../unknown ]; then echo '{"result":"ok"}'; exit; fi
+tokens=$(cat ../tokens 2>/dev/null || echo 30000)
+echo "{\\"result\\":\\"ok\\",\\"usage\\":{\\"promptTokenCount\\":$tokens,\\"candidatesTokenCount\\":0}}"`,
+  );
+  mock(
+    "npm",
+    `if [ "$1" = ci ] && [ -f ../fail-ci ]; then echo broken-ci; exit 1; fi
+if [ "$1" = test ] && [ -f ../fail-test ]; then echo failed-test; exit 1; fi
+if [ "$1" = run ] && [ "$2" = type-check ] && [ -f ../fail-tc ]; then echo failed-tc; exit 1; fi
+if [ "$1" = run ] && [ "$2" = build:web ] && [ -f ../fail-build ]; then echo failed-build; exit 1; fi`,
+  );
+  const cli = (...args: string[]) =>
+    spawnSync(process.execPath, ["factory.mts", ...args], {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: dir,
+        FACTORY_GEMINI_MODEL: "gemini-test-medium",
+        PATH: dir + ":" + process.env.PATH,
+      },
+    });
+  const run = (...args: string[]): string => {
+    const res = cli(...args);
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout;
+  };
+  const job = (id: string, f: string) => join(dir, "runs", id, f);
+  const readJob = (id: string) =>
+    JSON.parse(readFileSync(job(id, "job.json"), "utf8"));
+  const clock = join(dir, "clock.mjs");
+  writeFileSync(
+    clock,
+    "const real=Date.now();Date.now=()=>real+Number(process.env.HOURS)*3600000;",
+  );
+  const fire = (id: string, hours: number, customStamp?: string) => {
+    const stamp =
+      customStamp ??
+      digest(JSON.parse(readFileSync(job(id, "batch.json"), "utf8")));
+    return spawnSync(
+      process.execPath,
+      ["--import", clock, "factory.mts", "fire", id, stamp],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: dir,
+          FACTORY_GEMINI_MODEL: "gemini-test-medium",
+          PATH: dir + ":" + process.env.PATH,
+          HOURS: String(hours),
+        },
+      },
+    );
+  };
+  const now = new Date(Date.now() + 3600000);
+  const time = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 16);
+
+  // Batch 1: exclusions, isolated verification failure with counted usage, per-provider rollover, review-required, no eligible provider.
+  const ids = ["res1", "res1-b", "res1-c", "res1-d", "res1-e", "res1-f"];
+  for (const name of ids) run("new", name, repo, base, "Resilient task");
+  run("approve", "res1", "result");
+  run("approve", "res1-b", "result");
+  run("approve", "res1-c", "server/game.ts");
+  run("approve", "res1-d", "result", "--builder", "codex");
+  run("approve", "res1-e", "result", "--model", "gpt-test-astra");
+  run("approve", "res1-f", "result");
+  writeFileSync(job("res1", "fail-test"), "");
+  writeFileSync(job("res1", "tokens"), "30000");
+  writeFileSync(job("res1-b", "tokens"), "65000");
+  writeFileSync(job("res1-c", "sensitive"), "");
+  writeFileSync(job("res1-c", "tokens"), "35000");
+
+  // Validate schedule flags.
+  assert.match(
+    cli(
+      "schedule",
+      "res1",
+      time,
+      "--resilient",
+      "--exclude=bogus",
+      "--run-included",
+    ).stderr,
+    /Invalid excluded provider/,
+  );
+  assert.match(
+    cli("schedule", "res1", time, "--resilient", "--exclude=", "--run-included")
+      .stderr,
+    /Invalid excluded provider/,
+  );
+  assert.match(
+    cli("schedule", "res1", time, "--unknown-flag", "--run-included").stderr,
+    /Unknown schedule flag/,
+  );
+
+  run(
+    "schedule",
+    "res1",
+    time,
+    ...ids.slice(1),
+    "--resilient",
+    "--exclude=codex",
+    "--tokens=60000",
+    "--run-included",
+  );
+  const manifest = JSON.parse(readFileSync(job("res1", "batch.json"), "utf8"));
+  assert.equal(manifest.resilient, true);
+  assert.deepEqual(manifest.exclude, ["codex"]);
+  assert.equal(manifest.tokenLimit, 60000);
+  // Tampered stamp is rejected without starting jobs.
+  assert.match(fire("res1", 2, "badstamp").stderr, /Schedule changed/);
+
+  const res1Fire = fire("res1", 2);
+  assert.equal(res1Fire.status, 0, res1Fire.stderr);
+  assert.equal(existsSync(codexLog), false);
+  assert.equal(readJob("res1").status, "blocked");
+  assert.equal(readJob("res1-b").status, "ready-for-inspection");
+  assert.equal(readJob("res1-c").status, "review-required");
+  assert.equal(readJob("res1-d").status, "skipped");
+  assert.equal(readJob("res1-e").status, "skipped");
+  assert.equal(readJob("res1-f").status, "skipped");
+  // Approved jobs were not modified by runtime restrictions.
+  assert.equal(readJob("res1-d").approval.builder, "codex");
+  assert.equal(readJob("res1-e").approval.model, "gpt-test-astra");
+  assert.equal(readJob("res1").approval.builder, "auto");
+  // Verify rollover routing decisions.
+  assert.equal(
+    JSON.parse(readFileSync(job("res1", "routing.json"), "utf8")).selected
+      .provider,
+    "claude",
+  );
+  assert.equal(
+    JSON.parse(readFileSync(job("res1-b", "routing.json"), "utf8")).selected
+      .provider,
+    "gemini",
+  );
+  assert.equal(
+    JSON.parse(readFileSync(job("res1-c", "routing.json"), "utf8")).selected
+      .provider,
+    "claude",
+  );
+  const morning1 = readFileSync(job("res1", "morning.md"), "utf8");
+  assert.match(morning1, /Mode resilient/);
+  assert.match(morning1, /Known tokens 130000/);
+  assert.match(morning1, /claude: 65000 tokens \(threshold reached\)/);
+  assert.match(morning1, /gemini: 65000 tokens \(threshold reached\)/);
+  assert.match(morning1, /codex: 0 tokens \(excluded\)/);
+  assert.match(morning1, /## Holds/);
+  assert.match(morning1, /codex: Excluded for this batch/);
+  assert.match(morning1, /## Review needs/);
+  assert.match(morning1, /res1: blocked/);
+  assert.match(morning1, /res1-c: review-required/);
+  assert.match(morning1, /res1-d: skipped/);
+  // Re-firing consumed batch is rejected (no duplicate execution).
+  assert.match(fire("res1", 2).stderr, /Schedule already consumed/);
+
+  // Briefing includes blocked and skipped sibling batch context.
+  const briefData = JSON.parse(briefing(join(dir, "runs")));
+  assert.equal(briefData.batches.length, 1);
+  assert.equal(briefData.batches[0].id, "res1");
+  assert.equal(briefData.batches[0].resilient, true);
+  assert.deepEqual(
+    briefData.batches[0].blocked.map((x: { id: string }) => x.id),
+    ["res1"],
+  );
+  assert.deepEqual(
+    briefData.batches[0].skipped.map((x: { id: string }) => x.id),
+    ["res1-d", "res1-e", "res1-f"],
+  );
+
+  // Batch 2: continued execution across type-check and build verification failures.
+  for (const name of ["cont", "cont-b", "cont-c"]) {
+    run("new", name, repo, base, "Verification test");
+    run("approve", name, "result");
+    writeFileSync(job(name, "tokens"), "10000");
+  }
+  writeFileSync(job("cont", "fail-tc"), "");
+  writeFileSync(job("cont-b", "fail-build"), "");
+  run(
+    "schedule",
+    "cont",
+    time,
+    "cont-b",
+    "cont-c",
+    "--resilient",
+    "--exclude=codex",
+    "--tokens=125000",
+    "--run-included",
+  );
+  const contFire = fire("cont", 2);
+  assert.equal(contFire.status, 0, contFire.stderr);
+  assert.equal(readJob("cont").status, "blocked");
+  assert.equal(readJob("cont-b").status, "blocked");
+  assert.equal(readJob("cont-c").status, "ready-for-inspection");
+  assert.match(readFileSync(job("cont", "morning.md"), "utf8"), /Known tokens 30000/);
+
+  // Batch 3: unknown usage triggers unsafe stop and keeps unstarted jobs queued without duplicate execution.
+  for (const name of ["stopu", "stopu-b", "stopu-c"]) {
+    run("new", name, repo, base, "Unknown usage stop");
+    run("approve", name, "result");
+  }
+  writeFileSync(job("stopu", "tokens"), "20000");
+  writeFileSync(job("stopu-b", "unknown"), "");
+  run(
+    "schedule",
+    "stopu",
+    time,
+    "stopu-b",
+    "stopu-c",
+    "--resilient",
+    "--exclude=codex",
+    "--tokens=125000",
+    "--run-included",
+  );
+  const stopuFire = fire("stopu", 2);
+  assert.notEqual(stopuFire.status, 0);
+  assert.equal(readJob("stopu").status, "ready-for-inspection");
+  assert.equal(readJob("stopu-c").status, "queued");
+  assert.ok(readJob("stopu-c").approval);
+  assert.equal(readJob("stopu-c").batch, undefined);
+  assert.equal(existsSync(job("stopu-c", "calls.jsonl")), false);
+  const stopuMorning = readFileSync(job("stopu", "morning.md"), "utf8");
+  assert.match(stopuMorning, /Known tokens 20000/);
+  assert.match(stopuMorning, /Usage unavailable/);
+  assert.match(stopuMorning, /stopu-c queued \(unstarted\)/);
+  assert.match(fire("stopu", 2).stderr, /Schedule already consumed/);
+  assert.match(run("next"), /stopu-c/);
+  run("unqueue", "stopu-c");
+
+  // Batch 4: non-isolated failure (npm ci) stops resilient batch, counts usage, keeps unstarted jobs queued.
+  for (const name of ["stopi", "stopi-b"]) {
+    run("new", name, repo, base, "Unsafe install stop");
+    run("approve", name, "result");
+  }
+  writeFileSync(job("stopi", "tokens"), "15000");
+  writeFileSync(job("stopi", "fail-ci"), "");
+  run(
+    "schedule",
+    "stopi",
+    time,
+    "stopi-b",
+    "--resilient",
+    "--exclude=codex",
+    "--tokens=125000",
+    "--run-included",
+  );
+  const stopiFire = fire("stopi", 2);
+  assert.notEqual(stopiFire.status, 0);
+  assert.equal(readJob("stopi").status, "blocked");
+  assert.equal(readJob("stopi-b").status, "queued");
+  assert.ok(readJob("stopi-b").approval);
+  assert.equal(existsSync(job("stopi-b", "calls.jsonl")), false);
+  const stopiMorning = readFileSync(job("stopi", "morning.md"), "utf8");
+  assert.match(stopiMorning, /Known tokens 15000/);
+  assert.match(stopiMorning, /Stopped at npm ci/);
+  assert.match(stopiMorning, /stopi-b queued \(unstarted\)/);
+  assert.equal(existsSync(codexLog), false);
+});
