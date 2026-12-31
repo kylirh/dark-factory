@@ -1,5 +1,11 @@
 /** Bounded provider calls. A subscription login check cannot verify billing settings. */
 import { balance, reason, QuotaSkip, spendHold } from "./quota.mts";
+import {
+  finishProgress,
+  sampleProgress,
+  startProgress,
+  type ProgressTracker,
+} from "./progress.mts";
 import { execFile, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
@@ -161,6 +167,14 @@ export async function agent(
   // agy takes the complete print prompt as one argument and ignores piped text.
   const args = role === "gemini" ? [...flags, "-p", prompt] : flags;
   let interrupted: string | undefined;
+  let tracker: ProgressTracker | undefined;
+  if (builder) {
+    try {
+      tracker = startProgress(dir, join(dir, "work"), paths, start, remaining!);
+    } catch {
+      tracker = undefined;
+    }
+  }
   const output = await new Promise<{
     stdout: string;
     stderr: string;
@@ -200,13 +214,30 @@ export async function agent(
     const timer = setInterval(async () => {
       if (probing || child.killed || child.exitCode !== null) return;
       probing = true;
-      const current = await balance(role);
-      probing = false;
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      const hold = spendHold(remaining!, current);
-      if (hold && child.kill("SIGKILL")) interrupted = hold;
+      try {
+        const current = await balance(role);
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        const hold = spendHold(remaining!, current);
+        if (hold && child.kill("SIGKILL")) interrupted = hold;
+        else if (tracker && !interrupted) {
+          const tick = sampleProgress(tracker, Date.now(), current);
+          if (tick.warn) console.error("Progress warning: " + tick.reason);
+          if (tick.stop && child.kill("SIGKILL")) interrupted = tick.reason;
+        }
+      } catch {
+        /* Quota or progress telemetry must not stop the builder. */
+      } finally {
+        probing = false;
+      }
     }, 60000);
   });
+  if (tracker) {
+    try {
+      finishProgress(tracker, Date.now(), interrupted);
+    } catch {
+      /* Progress telemetry must not hide the provider result. */
+    }
+  }
   writeFileSync(
     join(dir, role + "-" + start + ".log"),
     [output.stdout, output.stderr, output.error?.message].join("\n"),

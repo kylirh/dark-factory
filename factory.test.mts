@@ -38,6 +38,7 @@ function mockBalance(dir: string): void {
 const FACTORY_FILES = [
   "routing.mts",
   "agents.mts",
+  "progress.mts",
   "factory.mts",
   "queue.mts",
   "screenshot.mts",
@@ -1420,6 +1421,10 @@ test("stops a running builder on a quota drop and preserves partial work", (t) =
       "}, 60000);",
       "}, 100);",
     ),
+  );
+  copyFileSync(
+    join(import.meta.dirname, "progress.mts"),
+    join(dir, "progress.mts"),
   );
   const quota = readFileSync(join(import.meta.dirname, "quota.mts"), "utf8");
   writeFileSync(

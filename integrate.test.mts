@@ -24,6 +24,7 @@ const MODULE_FILES = [
   "queue.mts",
   "routing.mts",
   "agents.mts",
+  "progress.mts",
   "quota.mts",
 ];
 
