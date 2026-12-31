@@ -54,6 +54,7 @@ export function briefing(root: string, ack?: string): string {
     if (job.batch) batchIds.add(job.batch);
     const routing = read("routing.json");
     const decision = routing ? JSON.parse(routing) : undefined;
+    const integration = read("integration-result.txt").trim();
     jobs.push({
       id,
       issue: job.issue,
@@ -65,6 +66,7 @@ export function briefing(root: string, ack?: string): string {
       usage,
       files: report.match(/^Files (.*)$/m)?.[1],
       result: report.split("\n")[0],
+      ...(integration ? { integration } : {}),
       report: report ? join(dir, "report.md") : undefined,
       batch,
     });

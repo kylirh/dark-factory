@@ -130,6 +130,7 @@ interface Batch {
   tokenLimit?: number;
   resilient?: boolean;
   exclude?: Provider[];
+  mergeLowRisk?: boolean;
 }
 
 const PROVIDER_BIN: Record<Provider, string> = {
@@ -205,11 +206,14 @@ export async function overnight(
     const extraIds: string[] = [];
     const excludedSet = new Set<Provider>();
     let resilient = false;
+    let mergeLowRisk = false;
     let tokenLimit = 50000;
     let sawTokens = false;
     for (const arg of args.slice(1, -1)) {
       if (arg === "--resilient") {
         resilient = true;
+      } else if (arg === "--merge-low-risk") {
+        mergeLowRisk = true;
       } else if (arg.startsWith("--exclude=")) {
         const raw = arg.slice("--exclude=".length);
         const names = raw.split(",");
@@ -236,6 +240,7 @@ export async function overnight(
       hashes: [],
       tokenLimit,
       ...(resilient ? { resilient: true } : {}),
+      ...(mergeLowRisk ? { mergeLowRisk: true } : {}),
       ...(exclude.length ? { exclude } : {}),
     };
   } else {
@@ -245,6 +250,12 @@ export async function overnight(
   if (batch.resilient !== undefined && typeof batch.resilient !== "boolean")
     throw Error("Invalid resilient setting in schedule.");
   const resilient = Boolean(batch.resilient);
+  if (
+    batch.mergeLowRisk !== undefined &&
+    typeof batch.mergeLowRisk !== "boolean"
+  )
+    throw Error("Invalid mergeLowRisk setting in schedule.");
+  const mergeLowRisk = Boolean(batch.mergeLowRisk);
   const exclude: Provider[] = batch.exclude ?? [];
   if (
     !Array.isArray(exclude) ||
@@ -275,7 +286,7 @@ export async function overnight(
       job.status = status;
       writeFileSync(file, JSON.stringify(job, null, 2));
     };
-    return { key, folder, job, write };
+    return { key, folder, file, job, write };
   });
   if (arming) {
     const bins = new Set<string>();
@@ -342,7 +353,8 @@ export async function overnight(
     (resilient
       ? "Mode resilient · Per-provider token threshold " + limitLabel
       : "Token threshold " + limitLabel) +
-      (exclude.length ? " · excluded: " + exclude.join(", ") : ""),
+      (exclude.length ? " · excluded: " + exclude.join(", ") : "") +
+      (mergeLowRisk ? " · merge-low-risk" : ""),
   ];
   const providerTokens: Partial<Record<Provider, number>> = {};
   const holds = new Set<string>(
@@ -410,12 +422,20 @@ export async function overnight(
       )
         throw Error("Scheduled approval changed.");
     }
-    for (const { key, folder, job, write } of jobs) {
+    for (let i = 0; i < jobs.length; i++) {
+      const { key, folder, file } = jobs[i];
       if (stop) break;
-      if (
-        job.status !== "scheduled" ||
-        existsSync(join(folder, "calls.jsonl"))
-      ) {
+      const current = JSON.parse(readFileSync(file, "utf8"));
+      if (existsSync(join(folder, "calls.jsonl"))) {
+        stop =
+          "Job " +
+          key +
+          " already started. Stopping to avoid duplicate execution.";
+        break;
+      }
+      if (digest(current) !== batch.hashes[i])
+        throw Error("Scheduled approval changed.");
+      if (current.status !== "scheduled" || current.batch !== id) {
         stop =
           "Job " +
           key +
@@ -424,7 +444,8 @@ export async function overnight(
       }
       const start = Date.now();
       const restrictions = currentRestrictions();
-      write("running");
+      current.status = "running";
+      writeFileSync(file, JSON.stringify(current, null, 2));
       let jobError: unknown;
       try {
         await run(folder, restrictions);
@@ -463,9 +484,7 @@ export async function overnight(
           }
         }
       }
-      const result = JSON.parse(
-        readFileSync(join(folder, "job.json"), "utf8"),
-      ).status;
+      const result = JSON.parse(readFileSync(file, "utf8")).status;
       const routingFile = join(folder, "routing.json");
       const decision = existsSync(routingFile)
         ? JSON.parse(readFileSync(routingFile, "utf8"))
@@ -475,27 +494,6 @@ export async function overnight(
       const tokenText = ranProvider
         ? (usageInfo?.label ?? "unknown")
         : "0";
-      const elapsed = Math.round((Date.now() - start) / 1000);
-      const suffix = jobError
-        ? " · " + oneLine(jobError)
-        : result === "review-required"
-          ? " · needs review"
-          : "";
-      notes.push(
-        choice
-          ? `- [${key}](../${key}/report.md) · ${choice.provider} ${choice.model} · ${result} · ${tokenText} tokens · ${elapsed}s${suffix}`
-          : `- [${key}](../${key}/report.md) · ${result} · ${tokenText} tokens · ${elapsed}s${suffix}`,
-      );
-      if (result === "review-required")
-        reviewNeeds.push(`${key}: review-required (sensitive files changed)`);
-      else if (result === "blocked" || jobError)
-        reviewNeeds.push(
-          `${key}: ${result}${jobError ? " (" + oneLine(jobError) + ")" : ""}`,
-        );
-      else if (result === "ready-for-inspection")
-        reviewNeeds.push(
-          `${key}: ready-for-inspection (inspect diff before apply)`,
-        );
       if (jobError) {
         const isolated =
           resilient &&
@@ -513,22 +511,87 @@ export async function overnight(
         stop = "Usage unavailable. No further jobs.";
       if (!stop && !resilient && total >= tokenLimit)
         stop = limitLabel + " token threshold reached.";
+      let integrationResult: string | undefined;
+      if (
+        mergeLowRisk &&
+        !stop &&
+        !jobError &&
+        result === "ready-for-inspection" &&
+        usageInfo &&
+        !usageInfo.unknown
+      ) {
+        try {
+          const { integrate } = (await import("./integrate.mts")) as {
+            integrate: (dir: string) => string;
+          };
+          integrationResult =
+            oneLine(integrate(folder)) ||
+            "review hold: empty integration result";
+        } catch (e) {
+          integrationResult =
+            "review hold: integration failed (" + oneLine(e) + ")";
+        }
+        writeFileSync(
+          join(folder, "integration-result.txt"),
+          integrationResult + "\n",
+        );
+      }
+      const elapsed = Math.round((Date.now() - start) / 1000);
+      const suffix = jobError
+        ? " · " + oneLine(jobError)
+        : integrationResult
+          ? " · " + integrationResult
+          : result === "review-required"
+            ? " · needs review"
+            : "";
+      notes.push(
+        choice
+          ? `- [${key}](../${key}/report.md) · ${choice.provider} ${choice.model} · ${result} · ${tokenText} tokens · ${elapsed}s${suffix}`
+          : `- [${key}](../${key}/report.md) · ${result} · ${tokenText} tokens · ${elapsed}s${suffix}`,
+      );
+      if (result === "review-required")
+        reviewNeeds.push(`${key}: review-required (sensitive files changed)`);
+      else if (result === "blocked" || jobError)
+        reviewNeeds.push(
+          `${key}: ${result}${jobError ? " (" + oneLine(jobError) + ")" : ""}`,
+        );
+      else if (result === "ready-for-inspection")
+        reviewNeeds.push(
+          integrationResult
+            ? `${key}: ${integrationResult}`
+            : `${key}: ready-for-inspection (inspect diff before apply)`,
+        );
       publish();
     }
   } catch (e) {
     stop = String(e);
   } finally {
-    for (const { job, key, write } of jobs) {
-      if (job.status !== "scheduled") continue;
-      delete job.at;
-      delete job.batch;
+    for (let i = 0; i < jobs.length; i++) {
+      const { file, key } = jobs[i];
+      if (!existsSync(file)) continue;
+      let current: Record<string, unknown>;
+      try {
+        current = JSON.parse(readFileSync(file, "utf8"));
+      } catch {
+        continue;
+      }
+      if (
+        current.status !== "scheduled" ||
+        current.batch !== id ||
+        digest(current) !== batch.hashes[i]
+      )
+        continue;
+      delete current.at;
+      delete current.batch;
       if (resilient) {
-        write("queued");
+        current.status = "queued";
+        writeFileSync(file, JSON.stringify(current, null, 2));
         notes.push("- " + key + " queued (unstarted)");
         reviewNeeds.push(`${key}: queued (unstarted after batch stop)`);
       } else {
-        delete job.approval;
-        write("prepared");
+        delete current.approval;
+        current.status = "prepared";
+        writeFileSync(file, JSON.stringify(current, null, 2));
         notes.push("- " + key + " skipped");
       }
     }
