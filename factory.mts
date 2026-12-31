@@ -378,7 +378,7 @@ async function runVerified(
         before,
       )
         .split("\0")
-        .filter((p) => /\.(ts|js|mjs|css|ya?ml|json)$/.test(p));
+        .filter((p) => /\.(ts|js|mjs|css|ya?ml|json|md)$/.test(p));
       const fd = openSync(log, "w");
       try {
         const isIsolatedVerification = (parts: string[]): boolean =>

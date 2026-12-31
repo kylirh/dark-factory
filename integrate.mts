@@ -182,7 +182,9 @@ function saveReport(jobDir: string, outcome: string): void {
     const reportPath = join(jobDir, "report.md");
     if (existsSync(reportPath)) {
       const existing = readFileSync(reportPath, "utf8");
-      const base = existing.replace(/\n*## Integration\n[\s\S]*$/, "").trimEnd();
+      const base = existing
+        .replace(/\n*## Integration\n[\s\S]*$/, "")
+        .trimEnd();
       writeFileSync(reportPath, `${base}\n\n## Integration\n\n${outcome}\n`);
     } else {
       writeFileSync(reportPath, `# Integration\n\n${outcome}\n`);
@@ -209,12 +211,7 @@ function cleanupWorktree(
       rmSync(tempRoot, { recursive: true, force: true });
     }
   } catch {
-    // Continue to worktree metadata prune.
-  }
-  try {
-    runGit(source, ["worktree", "prune"]);
-  } catch {
-    // Best-effort prune.
+    // Best-effort cleanup of the temporary directory only.
   }
 }
 
@@ -324,9 +321,7 @@ export function integrate(dir: string): string {
       );
     }
     if (!hasTrustedOrigin(trustedSource)) {
-      return finish(
-        `Review hold: source origin must be ${TRUSTED_ORIGIN}.`,
-      );
+      return finish(`Review hold: source origin must be ${TRUSTED_ORIGIN}.`);
     }
 
     const workHead = runGit(workDir, ["rev-parse", "HEAD"]);
@@ -583,10 +578,7 @@ export function integrate(dir: string): string {
       "--verify",
       "refs/remotes/origin/main^{commit}",
     ]);
-    if (
-      !trackingMainRes.ok ||
-      trackingMainRes.stdout.trim() !== expectedMain
-    ) {
+    if (!trackingMainRes.ok || trackingMainRes.stdout.trim() !== expectedMain) {
       return finish("Review hold: local main does not equal origin/main.");
     }
     const liveRemoteMain = remoteMainSha(trustedSource);
@@ -706,16 +698,22 @@ export function integrate(dir: string): string {
 
       const reuseChecks =
         expectedMain === job.base && candidateTree === job.tree;
-      if (!reuseChecks) {
+      const needsHookInstall =
+        reuseChecks && existsSync(join(tempWorktree, ".githooks/pre-commit"));
+      const steps: [string, ...string[]][] = !reuseChecks
+        ? [
+            ["npm", "ci"],
+            ["npm", "run", "type-check"],
+            ["npm", "test"],
+            ["npm", "run", "build:ts"],
+            ["npm", "run", "build:web"],
+          ]
+        : needsHookInstall
+          ? [["npm", "ci"]]
+          : [];
+      if (steps.length > 0) {
         const logPath = join(jobDir, "integration.log");
         const fd = openSync(logPath, "w");
-        const steps: [string, ...string[]][] = [
-          ["npm", "ci"],
-          ["npm", "run", "type-check"],
-          ["npm", "test"],
-          ["npm", "run", "build:ts"],
-          ["npm", "run", "build:web"],
-        ];
         try {
           for (const parts of steps) {
             const start = Date.now();
@@ -858,9 +856,7 @@ export function integrate(dir: string): string {
         trackingBeforePush.stdout.trim() !== expectedMain ||
         remoteBeforePush !== expectedMain
       ) {
-        return finish(
-          "Review hold: local or origin main moved before push.",
-        );
+        return finish("Review hold: local or origin main moved before push.");
       }
 
       const pushed = runGit(tempWorktree, [
@@ -917,9 +913,7 @@ export function integrate(dir: string): string {
       const localNote = fastForwarded
         ? "fast-forwarded local main"
         : "local fast-forward skipped";
-      return finish(
-        `Integrated ${id} (${commit}, ${mode}, ${localNote}).`,
-      );
+      return finish(`Integrated ${id} (${commit}, ${mode}, ${localNote}).`);
     } finally {
       cleanTemp();
     }

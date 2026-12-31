@@ -114,7 +114,13 @@ if [ "$1" = run ] && [ "$2" = build:web ]; then mkdir -p apps/web/dist && echo o
   git(source, "symbolic-ref", "HEAD", "refs/heads/main");
   git(source, "config", "user.name", "Test");
   git(source, "config", "user.email", "test@example.invalid");
-  git(source, "remote", "add", "origin", "https://github.com/kylirh/dark-war.git");
+  git(
+    source,
+    "remote",
+    "add",
+    "origin",
+    "https://github.com/kylirh/dark-war.git",
+  );
   git(
     source,
     "config",
@@ -294,10 +300,13 @@ test("reuses checks when main matches base, then reruns checks for a second non-
     git(fx.source, "log", "-1", "--format=%s", commit2),
     "feat(factory): integrate quotes-2",
   );
-  assert.deepEqual(
-    readFileSync(fx.npmCallsFile, "utf8").trim().split("\n"),
-    ["ci", "run type-check", "test", "run build:ts", "run build:web"],
-  );
+  assert.deepEqual(readFileSync(fx.npmCallsFile, "utf8").trim().split("\n"), [
+    "ci",
+    "run type-check",
+    "test",
+    "run build:ts",
+    "run build:web",
+  ]);
   assert.ok(existsSync(join(job2.dir, "integration.log")));
   assert.equal(
     readFileSync(join(fx.source, "docs/guide.md"), "utf8"),
@@ -381,7 +390,10 @@ test("holds on overlapping changes since base and on failed or mutating rerun ch
   const upstreamMain = git(fx.source, "rev-parse", "HEAD");
 
   const overlapRes = fx.integrate(overlapJob.dir);
-  assert.match(overlapRes, /Review hold: .*overlap.*src\/client\/systems\/input\.ts/);
+  assert.match(
+    overlapRes,
+    /Review hold: .*overlap.*src\/client\/systems\/input\.ts/,
+  );
   assert.equal(existsSync(fx.npmCallsFile), false);
   assert.equal(git(fx.source, "rev-parse", "HEAD"), upstreamMain);
   assert.equal(git(fx.remote, "rev-parse", "refs/heads/main"), upstreamMain);
@@ -397,10 +409,11 @@ if [ "$1" = test ]; then echo "unit failure" >&2; exit 1; fi`,
   );
   const failRes = fx.integrate(checkFailJob.dir);
   assert.match(failRes, /Review hold: .*npm test/);
-  assert.deepEqual(
-    readFileSync(fx.npmCallsFile, "utf8").trim().split("\n"),
-    ["ci", "run type-check", "test"],
-  );
+  assert.deepEqual(readFileSync(fx.npmCallsFile, "utf8").trim().split("\n"), [
+    "ci",
+    "run type-check",
+    "test",
+  ]);
   assert.match(
     readFileSync(join(checkFailJob.dir, "integration.log"), "utf8"),
     /unit failure/,
@@ -409,11 +422,12 @@ if [ "$1" = test ]; then echo "unit failure" >&2; exit 1; fi`,
   assert.equal(git(fx.remote, "rev-parse", "refs/heads/main"), upstreamMain);
 
   // Non-overlapping job passes exit codes, but a check step dirties the worktree.
-  fx.setNpmScript(
-    `if [ "$1" = test ]; then echo "dirty" >> README.md; fi`,
-  );
+  fx.setNpmScript(`if [ "$1" = test ]; then echo "dirty" >> README.md; fi`);
   const dirtyCheckRes = fx.integrate(mutatingCheckJob.dir);
-  assert.match(dirtyCheckRes, /Review hold: .*changed during integration checks/);
+  assert.match(
+    dirtyCheckRes,
+    /Review hold: .*changed during integration checks/,
+  );
   assert.equal(git(fx.source, "rev-parse", "HEAD"), upstreamMain);
   assert.equal(git(fx.remote, "rev-parse", "refs/heads/main"), upstreamMain);
   assert.equal(existsSync(join(fx.runs, "history.jsonl")), false);
@@ -577,8 +591,14 @@ test("enforces allowlist, diff limits, mode/type bans, exact approvals, and sour
   });
 
   writeFileSync(join(fx.source, "user-draft.txt"), "keep me\n");
-  assert.match(fx.integrate(validJob.dir), /Review hold: .*uncommitted|untracked/);
-  assert.equal(readFileSync(join(fx.source, "user-draft.txt"), "utf8"), "keep me\n");
+  assert.match(
+    fx.integrate(validJob.dir),
+    /Review hold: .*uncommitted|untracked/,
+  );
+  assert.equal(
+    readFileSync(join(fx.source, "user-draft.txt"), "utf8"),
+    "keep me\n",
+  );
   unlinkSync(join(fx.source, "user-draft.txt"));
 
   git(fx.source, "switch", "-q", "-c", "feature");
@@ -597,7 +617,7 @@ test("enforces allowlist, diff limits, mode/type bans, exact approvals, and sour
   git(peerClone, "commit", "-qm", "remote advance", "--allow-empty");
   git(peerClone, "push", "-q", "origin", "main");
   assert.match(fx.integrate(validJob.dir), /Review hold: .*origin\/main/);
-  git(fx.source, "fetch", "-q", "origin", "main");
+  git(fx.source, "fetch", "-q", "origin");
   git(fx.source, "merge", "--quiet", "--ff-only", "origin/main");
 
   // Non-ancestor base commit
@@ -614,7 +634,13 @@ test("enforces allowlist, diff limits, mode/type bans, exact approvals, and sour
   assert.match(fx.integrate(divergedJob.dir), /Review hold: .*ancestor/);
 
   // Untrusted origin URL
-  git(fx.source, "remote", "set-url", "origin", "https://example.invalid/other.git");
+  git(
+    fx.source,
+    "remote",
+    "set-url",
+    "origin",
+    "https://example.invalid/other.git",
+  );
   assert.match(fx.integrate(validJob.dir), /Review hold: .*origin/);
   git(
     fx.source,
@@ -656,4 +682,45 @@ test("enforces allowlist, diff limits, mode/type bans, exact approvals, and sour
     },
   });
   assert.match(fx.integrate(gitlinkJob.dir), /Review hold: .*gitlink/);
+});
+
+test("runs npm ci for reused checks when tracked .githooks/pre-commit is present", async (t) => {
+  const fx = await createFixture(t);
+  fx.setNpmScript(
+    `echo "$*" >> "${fx.npmCallsFile}"
+if [ "$1" = ci ]; then
+  mkdir -p node_modules/.bin
+  printf '#!/bin/sh\\nexit 0\\n' > node_modules/.bin/prettier
+  chmod 755 node_modules/.bin/prettier
+fi`,
+  );
+
+  mkdirSync(join(fx.source, ".githooks"), { recursive: true });
+  writeFileSync(
+    join(fx.source, ".githooks/pre-commit"),
+    "#!/bin/sh\nexec ./node_modules/.bin/prettier --check docs/guide.md\n",
+    { mode: 0o755 },
+  );
+  git(fx.source, "add", ".githooks/pre-commit");
+  git(fx.source, "commit", "-qm", "track pre-commit hook");
+  git(fx.source, "push", "-q", "origin", "main");
+  git(fx.source, "config", "core.hooksPath", ".githooks");
+
+  const job = fx.makeJob({
+    id: "hook-reuse",
+    paths: ["docs/guide.md"],
+    edits: (work) => {
+      writeFileSync(join(work, "docs/guide.md"), "Hook-checked guide\n");
+    },
+  });
+
+  const out = fx.integrate(job.dir);
+  assert.match(out, /^Integrated hook-reuse \([0-9a-f]{40}, reused checks/);
+  assert.deepEqual(readFileSync(fx.npmCallsFile, "utf8").trim().split("\n"), [
+    "ci",
+  ]);
+  assert.ok(existsSync(join(job.dir, "integration.log")));
+  const commit = git(fx.source, "rev-parse", "HEAD");
+  assert.equal(git(fx.remote, "rev-parse", "refs/heads/main"), commit);
+  assert.equal(git(fx.source, "rev-parse", `${commit}^{tree}`), job.tree);
 });

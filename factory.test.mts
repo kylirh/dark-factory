@@ -957,9 +957,7 @@ test("runtime routing exclusions block providers even for manual pins", () => {
     restrictions,
   );
   assert.equal(autoDecision.selected?.provider, "claude");
-  assert.ok(
-    autoDecision.excluded.includes("codex: Excluded for this batch"),
-  );
+  assert.ok(autoDecision.excluded.includes("codex: Excluded for this batch"));
   const pinnedBuilder = rank(
     approve("Feature", ["a.ts", "--builder", "codex"]),
     health,
@@ -968,9 +966,7 @@ test("runtime routing exclusions block providers even for manual pins", () => {
     restrictions,
   );
   assert.equal(pinnedBuilder.selected, undefined);
-  assert.ok(
-    pinnedBuilder.excluded.includes("codex: Excluded for this batch"),
-  );
+  assert.ok(pinnedBuilder.excluded.includes("codex: Excluded for this batch"));
   const pinnedModel = rank(
     approve("Feature", ["a.ts", "--model", "gpt-test-astra"]),
     health.slice(1),
@@ -1236,7 +1232,10 @@ if [ "$1" = run ] && [ "$2" = build:web ] && [ -f ../fail-build ]; then echo fai
   assert.equal(readJob("cont").status, "blocked");
   assert.equal(readJob("cont-b").status, "blocked");
   assert.equal(readJob("cont-c").status, "ready-for-inspection");
-  assert.match(readFileSync(job("cont", "morning.md"), "utf8"), /Known tokens 30000/);
+  assert.match(
+    readFileSync(job("cont", "morning.md"), "utf8"),
+    /Known tokens 30000/,
+  );
 
   // Batch 3: unknown usage triggers unsafe stop and keeps unstarted jobs queued without duplicate execution.
   for (const name of ["stopu", "stopu-b", "stopu-c"]) {
@@ -1333,10 +1332,9 @@ if [ "$1" = run ] && [ "$2" = build:web ] && [ -f ../fail-build ]; then echo fai
   );
   const mlrFire = fire("mlr", 2);
   assert.notEqual(mlrFire.status, 0);
-  assert.deepEqual(
-    readFileSync(integrateLog, "utf8").trim().split("\n"),
-    ["mlr"],
-  );
+  assert.deepEqual(readFileSync(integrateLog, "utf8").trim().split("\n"), [
+    "mlr",
+  ]);
   assert.equal(
     readFileSync(job("mlr", "integration-result.txt"), "utf8"),
     "integrated mlr\n",

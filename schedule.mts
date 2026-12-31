@@ -491,9 +491,7 @@ export async function overnight(
         : undefined;
       for (const item of decision?.excluded ?? []) holds.add(item);
       const choice = decision?.selected;
-      const tokenText = ranProvider
-        ? (usageInfo?.label ?? "unknown")
-        : "0";
+      const tokenText = ranProvider ? (usageInfo?.label ?? "unknown") : "0";
       if (jobError) {
         const isolated =
           resilient &&
