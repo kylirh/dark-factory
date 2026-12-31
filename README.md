@@ -2,7 +2,7 @@
 
 A local command-line queue for small, reviewable changes to [Dark War](https://github.com/kylirh/dark-war). Give it a GitHub issue, a specific outcome and a file or directory scope. It runs one approved job in a separate clone, verifies the result and leaves a patch (and optional browser screenshot) for inspection.
 
-**No recurring model calls, automatic merging or publishing.** GitHub hosts this code and runs offline tests with fake providers. Jobs, logs and credentials stay off GitHub. A live provider receives the prompt and any context its client reads.
+**No recurring model calls or automatic merging by default.** Scheduled batches can opt in to `--merge-low-risk` for allowlisted low-risk changes. GitHub hosts this code and runs offline tests with fake providers. Jobs, logs and credentials stay off GitHub. A live provider receives the prompt and any context its client reads.
 
 ## Requirements
 
@@ -11,7 +11,7 @@ A local command-line queue for small, reviewable changes to [Dark War](https://g
 - For live calls, sign in to your chosen native CLI (`codex`, `claude`, `agy`, or `grok`). Manual work and all checks work without AI subscriptions.
 - For optional `--screenshot` verification, Chrome or Chromium (or set `FACTORY_BROWSER`).
 
-Run `node --test factory.test.mts` to check the installation. Run `./factory.mts help` for the command list.
+Run `node --test factory.test.mts integrate.test.mts` to check the installation. Run `./factory.mts help` for the command list.
 
 ## Automatic selection
 
@@ -83,16 +83,17 @@ The factory records CLI search paths at scheduling and checks CLI options and lo
 
 All ten slots share one budget by default. Standard batches stop on failure, unknown usage, or 50,000 reported tokens. Place `--tokens=N` before `--run-included` when scheduling (1–125,000). This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Jobs left unstarted by a standard batch stop return to `prepared`. Quota skips are marked `skipped`.
 
-For opt-in resilient multi-provider batches (still bounded to 1–10 independent approved jobs, with no automatic retries, paid fallback, auto-apply or auto-merge), pass `--resilient` and optional `--exclude=PROVIDER[,...]` before `--run-included`:
+For opt-in resilient multi-provider batches (still bounded to 1–10 independent approved jobs, with no automatic retries or paid fallback; auto-merge stays off unless `--merge-low-risk` is passed), pass `--resilient` and optional `--exclude=PROVIDER[,...]` or `--merge-low-risk` before `--run-included`:
 
 ```sh
 ./factory.mts schedule first "$(date -v+1H +%Y-%m-%dT%H:%M)" second third \
-  --resilient --exclude=codex --tokens=125000 --run-included
+  --resilient --exclude=codex --tokens=125000 --merge-low-risk --run-included
 ```
 
 - `--exclude=PROVIDER[,...]` validates provider names (`codex`, `claude`, `gemini`, `grok`), persists them in the hashed `batch.json` manifest without modifying `job.json` approvals, and excludes them from discovery and selection even for manual provider or model pins.
 - In `--resilient` mode, `--tokens=N` (default 50,000, max 125,000) is a soft **per-provider** threshold with no additional shared cap. Reported usage counts even for failed jobs. When a provider reaches its threshold, it is retired for subsequent jobs and routing recomputes the best remaining eligible match with live quota checks.
 - Resilient batches continue after isolated verification failures with known usage (`npm test`, `type-check`, `build:ts`, `build:web`, formatting) or when no eligible provider is available. They stop on unknown usage, integrity, billing, install, scope, or provider errors, leaving unstarted jobs `queued` (with approvals intact) to avoid duplicate execution.
+- `--merge-low-risk` (default off) runs `integrate.mts` after a scheduled job finishes as `ready-for-inspection` with passed checks and known usage (never for failed, unknown-usage, or `review-required` jobs). It only targets a trusted, clean `main` branch in the sibling `dark-war` checkout for small, exact-scope changes on an explicit allowlist (docs, TypeScript tests, `tools/asset-compiler.test.mjs`, and approved input, UI, decision-summary, first-play hints, critical health, or contextual quotes files). On an unchanged fresh `main`, the exact verified tree can reuse checks; otherwise, if no changed paths overlap, it re-tests in an isolated checkout. Integration is fast-forward only via ordinary push, and any failure or mismatch leaves the job for manual review. Automated integration reduces manual steps but still carries risk; inspect `runs/<id>/integration-result.txt`, `morning.md`, and `briefing.mts` output.
 
 The morning report (`runs/<first>/morning.md`) records outcomes, total tokens overall and per provider, holds, and review needs even when jobs fail. `briefing.mts` includes relevant blocked, skipped, and unstarted sibling batch context when reporting new builder activity. For model selection details, inspect `runs/<id>/routing.json`. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
 

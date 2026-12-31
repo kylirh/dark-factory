@@ -1005,6 +1005,18 @@ test("resilient schedule handles exclusions, per-provider rollover, isolated ver
   );
   const base = git("rev-parse", "HEAD");
   const codexLog = join(dir, "codex-touched");
+  const integrateLog = join(dir, "integrate-calls.log");
+  writeFileSync(
+    join(dir, "integrate.mts"),
+    `import { appendFileSync } from "node:fs";
+import { basename } from "node:path";
+export function integrate(folder: string): string {
+  const id = basename(folder);
+  appendFileSync(${JSON.stringify(integrateLog)}, id + "\\n");
+  return "integrated " + id;
+}
+`,
+  );
   const mock = (name: string, body: string) =>
     writeFileSync(join(dir, name), "#!/bin/sh\n" + body + "\n", {
       mode: 0o755,
@@ -1287,4 +1299,57 @@ if [ "$1" = run ] && [ "$2" = build:web ] && [ -f ../fail-build ]; then echo fai
   assert.match(stopiMorning, /Stopped at npm ci/);
   assert.match(stopiMorning, /stopi-b queued \(unstarted\)/);
   assert.equal(existsSync(codexLog), false);
+  assert.equal(existsSync(integrateLog), false);
+
+  // Batch 5: --merge-low-risk invokes integrate(folder) only for checked, known-usage ready-for-inspection jobs.
+  for (const name of ["mlr", "mlr-fail", "mlr-rev", "mlr-unk"])
+    run("new", name, repo, base, "Merge low risk test");
+  run("approve", "mlr", "result");
+  run("approve", "mlr-fail", "result");
+  run("approve", "mlr-rev", "server/game.ts");
+  run("approve", "mlr-unk", "result");
+  writeFileSync(job("mlr", "tokens"), "10000");
+  writeFileSync(job("mlr-fail", "tokens"), "10000");
+  writeFileSync(job("mlr-fail", "fail-test"), "");
+  writeFileSync(job("mlr-rev", "tokens"), "10000");
+  writeFileSync(job("mlr-rev", "sensitive"), "");
+  writeFileSync(job("mlr-unk", "unknown"), "");
+  run(
+    "schedule",
+    "mlr",
+    time,
+    "mlr-fail",
+    "mlr-rev",
+    "mlr-unk",
+    "--resilient",
+    "--exclude=codex",
+    "--tokens=125000",
+    "--merge-low-risk",
+    "--run-included",
+  );
+  assert.equal(
+    JSON.parse(readFileSync(job("mlr", "batch.json"), "utf8")).mergeLowRisk,
+    true,
+  );
+  const mlrFire = fire("mlr", 2);
+  assert.notEqual(mlrFire.status, 0);
+  assert.deepEqual(
+    readFileSync(integrateLog, "utf8").trim().split("\n"),
+    ["mlr"],
+  );
+  assert.equal(
+    readFileSync(job("mlr", "integration-result.txt"), "utf8"),
+    "integrated mlr\n",
+  );
+  for (const name of ["mlr-fail", "mlr-rev", "mlr-unk"])
+    assert.equal(existsSync(job(name, "integration-result.txt")), false);
+  const mlrMorning = readFileSync(job("mlr", "morning.md"), "utf8");
+  assert.match(mlrMorning, /merge-low-risk/);
+  assert.match(mlrMorning, /integrated mlr/);
+  const mlrBrief = JSON.parse(briefing(join(dir, "runs")));
+  const briefJob = (id: string) =>
+    mlrBrief.jobs.find((j: { id: string }) => j.id === id);
+  assert.equal(briefJob("mlr").integration, "integrated mlr");
+  for (const name of ["mlr-fail", "mlr-rev", "mlr-unk"])
+    assert.equal(briefJob(name)?.integration, undefined);
 });
