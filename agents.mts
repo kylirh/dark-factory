@@ -1,6 +1,6 @@
 /** Bounded provider calls. A subscription login check cannot verify billing settings. */
-import { balance, reason, QuotaSkip } from "./quota.mts";
-import { spawnSync } from "node:child_process";
+import { balance, reason, QuotaSkip, spendHold } from "./quota.mts";
+import { execFile, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -89,6 +89,18 @@ export function parseProviderOutput(
   return { text: stdout, tokens: "unknown" };
 }
 
+export class ProviderError extends Error {}
+
+function providerResult(stdout: string) {
+  try {
+    const data = JSON.parse(stdout);
+    if (data && typeof data === "object" && !Array.isArray(data)) return data;
+  } catch {
+    /* Preserve the raw log for inspection. */
+  }
+  throw new ProviderError("Invalid provider response. Inspect the run log.");
+}
+
 export async function agent(
   dir: string,
   role: string,
@@ -96,6 +108,7 @@ export async function agent(
   extra = "",
   builder = role === "codex",
   choice?: { model: string; effort: string },
+  paths: string[] = [],
 ): Promise<string> {
   if (!isProvider(role)) throw Error("Choose codex, claude, gemini or grok.");
   const brief = readFileSync(join(dir, "brief.md"), "utf8") + "\n" + extra;
@@ -125,6 +138,7 @@ export async function agent(
     builder,
     choice?.model,
     choice?.effort,
+    paths,
   );
   const remaining = await balance(role);
   const skip = reason(remaining);
@@ -146,13 +160,52 @@ export async function agent(
   );
   // agy takes the complete print prompt as one argument and ignores piped text.
   const args = role === "gemini" ? [...flags, "-p", prompt] : flags;
-  const output = spawnSync(cli, args, {
-    env,
-    cwd: builder ? join(dir, "work") : dir,
-    input: role === "gemini" ? undefined : prompt,
-    encoding: "utf8",
-    timeout: builder ? 900000 : 120000,
-    maxBuffer: 4000000,
+  let interrupted: string | undefined;
+  const output = await new Promise<{
+    stdout: string;
+    stderr: string;
+    status: number | null;
+    error: Error | null;
+  }>((resolve) => {
+    const child = execFile(
+      cli,
+      args,
+      {
+        env,
+        cwd: builder ? join(dir, "work") : dir,
+        encoding: "utf8",
+        timeout: builder ? 900000 : 120000,
+        killSignal: "SIGKILL",
+        maxBuffer: 4000000,
+      },
+      (error, stdout, stderr) => {
+        clearInterval(timer);
+        resolve({
+          stdout,
+          stderr,
+          error,
+          status: error
+            ? typeof error.code === "number"
+              ? error.code
+              : null
+            : 0,
+        });
+      },
+    );
+    child.stdin?.on("error", () => {
+      /* CLI may exit before reading stdin. */
+    });
+    child.stdin?.end(role === "gemini" ? undefined : prompt);
+    let probing = false;
+    const timer = setInterval(async () => {
+      if (probing || child.killed || child.exitCode !== null) return;
+      probing = true;
+      const current = await balance(role);
+      probing = false;
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const hold = spendHold(remaining!, current);
+      if (hold && child.kill("SIGKILL")) interrupted = hold;
+    }, 60000);
   });
   writeFileSync(
     join(dir, role + "-" + start + ".log"),
@@ -176,8 +229,14 @@ export async function agent(
       output.status ?? "interrupted",
     ].join(" ") + "\n",
   );
+  if (interrupted)
+    throw new ProviderError("Stopped during call: " + interrupted);
+  if (role === "grok" && /permission required:/i.test(output.stderr))
+    throw new ProviderError(
+      "Grok needed interactive permission. Inspect the retained session.",
+    );
   if (role === "grok" && output.status === 0) {
-    const result = JSON.parse(output.stdout);
+    const result = providerResult(output.stdout);
     if (
       result.is_error ||
       result.isError ||
@@ -186,23 +245,32 @@ export async function agent(
       typeof result.result !== "string" ||
       !result.result.trim()
     )
-      throw Error(
+      throw new ProviderError(
         "Grok did not return a successful result. Inspect the run log.",
       );
   }
-  if (role === "gemini" && output.stdout?.trimStart().startsWith("{")) {
-    const result = JSON.parse(output.stdout);
+  if (
+    (role === "gemini" || role === "claude") &&
+    output.stdout?.trimStart().startsWith("{")
+  ) {
+    const result = providerResult(output.stdout);
+    if (result.is_error)
+      throw new ProviderError(
+        "Provider returned an error. Inspect the run log.",
+      );
     if (result.denied_actions?.length)
-      throw Error(
+      throw new ProviderError(
         "Antigravity reported a denied tool request. Inspect the provider log before retrying.",
       );
     if (result.status && result.status !== "SUCCESS")
-      throw Error(
+      throw new ProviderError(
         "Antigravity returned an unsuccessful status. Inspect the provider log.",
       );
   }
   if (output.status !== 0)
-    throw Error("Provider stopped. Inspect the run log. No automatic retry.");
+    throw new ProviderError(
+      "Provider stopped. Inspect the run log. No automatic retry.",
+    );
   console.log(parsed.text);
   return parsed.text;
 }
@@ -224,6 +292,7 @@ function provider(
   builder: boolean,
   selected?: string,
   effort = "low",
+  paths: string[] = [],
 ) {
   const google = role === "gemini",
     claude = role === "claude";
@@ -270,6 +339,8 @@ function provider(
       builder ? "acceptEdits" : "plan",
       "--tools",
       builder ? "Read,Glob,Grep,Edit,Write" : "",
+      // Headless Grok can still prompt under acceptEdits. Only grant approved paths.
+      ...(builder ? paths.flatMap((path) => ["--allow", `Edit(${path})`]) : []),
       "--max-turns",
       builder ? "12" : "1",
       "-p",

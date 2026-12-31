@@ -87,12 +87,13 @@ For opt-in resilient multi-provider batches (still bounded to 1–10 independent
 
 ```sh
 ./factory.mts schedule first "$(date -v+1H +%Y-%m-%dT%H:%M)" second third \
-  --resilient --exclude=codex --tokens=125000 --merge-low-risk --run-included
+  --resilient --merge-low-risk --run-included
 ```
 
 - `--exclude=PROVIDER[,...]` validates provider names (`codex`, `claude`, `gemini`, `grok`), persists them in the hashed `batch.json` manifest without modifying `job.json` approvals, and excludes them from discovery and selection even for manual provider or model pins.
-- In `--resilient` mode, `--tokens=N` (default 50,000, max 125,000) is a soft **per-provider** threshold with no additional shared cap. Reported usage counts even for failed jobs. When a provider reaches its threshold, it is retired for subsequent jobs and routing recomputes the best remaining eligible match with live quota checks.
-- Resilient batches continue after isolated verification failures with known usage (`npm test`, `type-check`, `build:ts`, `build:web`, formatting) or when no eligible provider is available. They stop on unknown usage, integrity, billing, install, scope, or provider errors, leaving unstarted jobs `queued` (with approvals intact) to avoid duplicate execution.
+- **Recommended for independent jobs** — use `--resilient` without a token threshold. The factory records raw tokens, including any cached reads providers count. It checks the selected subscription again after each job and saves `quota-after.json`. A failed provider call, unavailable usage or an unusually large balance drop pauses that provider for the rest of this batch. Other eligible providers can take later jobs. The failed job stays available for inspection and gets no automatic retry. Unknown usage prevents automatic integration.
+- To impose a soft per-provider token threshold, pass `--resilient --tokens=N` (1–125,000). Explicit thresholds and older saved batches retain their original stop rules, including stopping the batch on provider errors or unknown usage.
+- Resilient batches continue after isolated verification failures or when no eligible provider is available. Integrity, scope and installation failures stop the batch and return unstarted jobs to `queued`.
 - `--merge-low-risk` (default off) runs `integrate.mts` after a scheduled job finishes as `ready-for-inspection` with passed checks and known usage (never for failed, unknown-usage, or `review-required` jobs). It only targets a trusted, clean `main` branch in the sibling `dark-war` checkout for small, exact-scope changes on an explicit allowlist (docs, TypeScript tests, `tools/asset-compiler.test.mjs`, and approved input, UI, decision-summary, first-play hints, critical health, or contextual quotes files). On an unchanged fresh `main`, the exact verified tree can reuse checks; otherwise, if no changed paths overlap, it re-tests in an isolated checkout. Integration is fast-forward only via ordinary push, and any failure or mismatch leaves the job for manual review. Automated integration reduces manual steps but still carries risk; inspect `runs/<id>/integration-result.txt`, `morning.md`, and `briefing.mts` output.
 
 The morning report (`runs/<first>/morning.md`) records outcomes, total tokens overall and per provider, holds, and review needs even when jobs fail. `briefing.mts` includes relevant blocked, skipped, and unstarted sibling batch context when reporting new builder activity. For model selection details, inspect `runs/<id>/routing.json`. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
@@ -119,11 +120,11 @@ For Gemini (`agy`) builds or reviews, check `agy login --status` and `agy usage`
 
 Use the [unified Grok Build CLI](https://docs.grok.com/build/cli/reference) (2.x). Run `grok login` with your subscription account on the Mac that will run the job. Check `grok whoami --format json` and `grok usage --json` locally. Keep credentials private and verify the trial is active before approving included usage.
 
-Choose `--builder grok` for a manual or overnight build, or `--reviewer grok` for manual review of another builder's work. Grok builds use only first-party Grok model IDs. The factory requests file tools for builds, an empty tool list for reviews, and disables web search, memory and subagents. Limits are 12 turns per build and one per review. No API key is needed.
+Choose `--builder grok` for a manual or overnight build, or `--reviewer grok` for manual review of another builder's work. Grok builds use only first-party Grok model IDs. For unattended edits the factory passes an explicit Grok `Edit` permission for each approved path. The factory requests file tools for builds, an empty tool list for reviews, and disables web search, memory and subagents. Limits are 12 turns per build and one per review. No API key is needed.
 
 ## Subscription reserves
 
-Run `node quota.mts` to read current five-hour and weekly percentages without a generation request. Live builders, corrections and reviewers check their own provider again immediately before launch. The factory skips a provider with **30% or less weekly** or **under 20% five-hour** remaining, or with unavailable limits. It logs the decision in the job's `quota.jsonl`. Scheduled skips leave the other independent jobs eligible. A failed login or missing usage after a launch still stops the batch. Use a fresh job to retry skipped work.
+Run `node quota.mts` to read current five-hour and weekly percentages without a generation request. Live builders, corrections and reviewers check their own provider again immediately before launch. The factory skips a provider with **30% or less weekly** or **under 20% five-hour** remaining, or with unavailable limits. It logs the decision in the job's `quota.jsonl`. Scheduled skips leave the other independent jobs eligible. Use a fresh job to retry skipped work.
 
 - Codex reads the ChatGPT account's Codex limits through its app server. The factory requires confirmation that no credits are available.
 - Claude Code uses its interactive `/usage` display through macOS Expect in the already trusted sibling Dark War directory. The reader requests a full redraw after loading and requires explicit confirmation that usage credits are off. A trust prompt, UI change or unavailable display can cause a skip.
@@ -131,7 +132,9 @@ Run `node quota.mts` to read current five-hour and weekly percentages without a 
 - Optional Grok Premium exception for accounts reporting unlimited pay-as-you-go: create a local `runs/.grok-included` containing only `Premium`. Remove it to restore the default. This permits first-party Grok calls only when the CLI reports zero cents spent and more than 45% weekly remaining. Keep automatic top-ups off. This setting does not change account billing. A running call can exceed the reserve and incur charges.
 - Antigravity reads the Gemini Models group from `agy usage --json`. Factory sessions set `useG1Credits` to false. The full builder or review prompt is passed as one `-p` argument. Local process listings may expose that argument, so keep secrets out of briefs and review evidence.
 
-No automatic purchases, account changes or fallback providers. These are start checks. An active session or simultaneous personal use can cross a reserve. Keep account-level automatic reload disabled separately.
+During a call the factory samples the active subscription once a minute. It stops the local CLI if the balance becomes unavailable, reaches a reserve or falls by at least **5 weekly percentage points** or **15 five-hour points** since launch. Calls also time out after 15 minutes for builders and two minutes for reviewers. Partial work stays in the job checkout. No automatic purchases or account changes.
+
+These are best-effort safeguards. Concurrent personal use counts toward the same drop. Delayed readings, in-flight remote work or a short burst can cross a reserve before the next check. Keep account-level automatic reload disabled separately.
 
 ## Use fewer tokens
 

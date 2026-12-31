@@ -1,5 +1,5 @@
 /** Temporary local repositories and CLI doubles only. No network or subscription needed. */
-import { parseBalance, reason } from "./quota.mts";
+import { parseBalance, reason, spendHold } from "./quota.mts";
 import { digest } from "./schedule.mts";
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
@@ -578,7 +578,7 @@ printf '\\211PNG\\r\\n\\032\\nfake' > "$out"
     `[ -z "$XAI_API_KEY$GROK_API_KEY$CURSOR_API_KEY" ] || exit 4
 if [ "$1" = whoami ]; then echo '{"isAuthenticated":true,"hasAccessToken":true,"hasRefreshToken":true}'; exit; fi
 case "$*" in
- *acceptEdits*) grep -q 'Only edit files matching' || exit 5; echo 'updated' > README.md ;;
+ *acceptEdits*) case "$*" in *"--allow Edit(README.md)"*) ;; *) exit 8;; esac; grep -q 'Only edit files matching' || exit 5; echo 'updated' > README.md ;;
  *plan*) grep -q 'Review the supplied text' || exit 6 ;;
  *) exit 7 ;;
 esac
@@ -1026,6 +1026,7 @@ export function integrate(folder: string): string {
     `if [ "$1" = auth ]; then echo '{"authMethod":"claude.ai"}'; exit; fi
 if [ "$1" = --help ]; then echo "--model --effort --output-format --tools --strict-mcp-config --setting-sources --no-session-persistence --permission-mode"; exit; fi
 if [ -f ../sensitive ]; then mkdir -p server && echo change > server/game.ts; else echo change > result; fi
+if [ -f ../provider-error ]; then echo '{"is_error":true,"usage":{"input_tokens":4000}}'; exit; fi
 if [ -f ../unknown ]; then echo '{"result":"ok"}'; exit; fi
 tokens=$(cat ../tokens 2>/dev/null || echo 30000)
 echo "{\\"result\\":\\"ok\\",\\"usage\\":{\\"input_tokens\\":$tokens,\\"output_tokens\\":0}}"`,
@@ -1036,6 +1037,7 @@ echo "{\\"result\\":\\"ok\\",\\"usage\\":{\\"input_tokens\\":$tokens,\\"output_t
 if [ "$1" = login ]; then echo "Signed in as test@example.invalid"; exit; fi
 if [ "$1" = --help ]; then echo "--model --settings --mode --sandbox --disable-slash-commands --output-format --print-timeout"; exit; fi
 if [ -f ../sensitive ]; then mkdir -p server && echo change > server/game.ts; else echo change > result; fi
+if [ -f ../provider-error ]; then echo '{"is_error":true,"usage":{"input_tokens":4000}}'; exit; fi
 if [ -f ../unknown ]; then echo '{"result":"ok"}'; exit; fi
 tokens=$(cat ../tokens 2>/dev/null || echo 30000)
 echo "{\\"result\\":\\"ok\\",\\"usage\\":{\\"promptTokenCount\\":$tokens,\\"candidatesTokenCount\\":0}}"`,
@@ -1350,4 +1352,96 @@ if [ "$1" = run ] && [ "$2" = build:web ] && [ -f ../fail-build ]; then echo fai
   assert.equal(briefJob("mlr").integration, "integrated mlr");
   for (const name of ["mlr-fail", "mlr-rev", "mlr-unk"])
     assert.equal(briefJob(name)?.integration, undefined);
+
+  const live = ["live", "live-error", "live-held", "live-next"];
+  for (const id of live) {
+    run("new", id, repo, base, "Quota test");
+    run(
+      "approve",
+      id,
+      "result",
+      "--builder",
+      id === "live-next" ? "gemini" : "claude",
+    );
+  }
+  writeFileSync(job("live", "tokens"), "265528");
+  writeFileSync(job("live-error", "provider-error"), "");
+  run(
+    "schedule",
+    ...["live", time, ...live.slice(1)],
+    "--resilient",
+    "--exclude=codex",
+    "--run-included",
+  );
+  const fired = fire("live", 2);
+  assert.equal(fired.status, 0, fired.stderr);
+  assert.equal(readJob("live").status, "ready-for-inspection");
+  assert.equal(readJob("live-error").status, "blocked");
+  assert.equal(readJob("live-held").status, "skipped");
+  assert.equal(readJob("live-next").status, "ready-for-inspection");
+  assert.match(
+    readFileSync(job("live", "morning.md"), "utf8"),
+    /Provider call failed/,
+  );
+});
+
+test("quota guard compares percentage points and respects reserves", () => {
+  const start = { weekly: 85, fiveHour: 90 };
+  assert.equal(spendHold(start, { weekly: 81, fiveHour: 76 }), undefined);
+  assert.match(spendHold(start, { weekly: 80, fiveHour: 90 })!, /Weekly/);
+  assert.match(spendHold(start, { weekly: 85, fiveHour: 75 })!, /Five-hour/);
+  assert.match(spendHold(start, null)!, /unavailable/);
+  assert.match(
+    spendHold({ weekly: 34, fiveHour: null }, { weekly: 30, fiveHour: null })!,
+    /reserve/,
+  );
+});
+
+test("stops a running builder on a quota drop and preserves partial work", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "guard-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "work"));
+  writeFileSync(join(dir, "brief.md"), "Monitor the fake builder");
+  writeFileSync(
+    join(dir, "agents.mts"),
+    readFileSync(join(import.meta.dirname, "agents.mts"), "utf8").replace(
+      "}, 60000);",
+      "}, 100);",
+    ),
+  );
+  const quota = readFileSync(join(import.meta.dirname, "quota.mts"), "utf8");
+  writeFileSync(
+    join(dir, "quota.mts"),
+    quota.slice(0, quota.indexOf("async function codex(")) +
+      "let n=0; export async function balance(){return {weekly:n++?75:80,fiveHour:null};}",
+  );
+  writeFileSync(
+    join(dir, "grok"),
+    `#!/bin/sh
+if [ "$1" = whoami ]; then echo '{"isAuthenticated":true,"hasAccessToken":true,"hasRefreshToken":true}'; exit; fi
+echo partial > result
+exec /bin/sleep 10
+`,
+    { mode: 0o755 },
+  );
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      'import {agent} from "./agents.mts"; await agent(".","grok",true,"",true,undefined,["result"]);',
+    ],
+    {
+      cwd: dir,
+      env: { ...process.env, PATH: dir },
+      encoding: "utf8",
+      timeout: 4000,
+    },
+  );
+  assert.match(result.stderr, /Stopped during call: Weekly balance/);
+  assert.equal(readFileSync(join(dir, "work/result"), "utf8"), "partial\n");
+  assert.match(
+    readFileSync(join(dir, "usage.log"), "utf8"),
+    /exit interrupted/,
+  );
 });

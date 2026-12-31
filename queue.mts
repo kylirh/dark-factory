@@ -9,7 +9,7 @@ import {
   type RouteRestrictions,
 } from "./routing.mts";
 import { QuotaSkip } from "./quota.mts";
-import { agent, isProvider, type Provider } from "./agents.mts";
+import { agent, ProviderError, isProvider, type Provider } from "./agents.mts";
 
 export class VerificationError extends Error {}
 
@@ -260,25 +260,35 @@ export async function executeJob(
     for (let attempt = 0; ; attempt++) {
       phase = attempt ? "correction" : "implementation";
       calls++;
-      summary = await agent(
-        dir,
-        builder,
-        true,
-        scope + correction,
-        true,
-        selected,
-      );
+      let failure: ProviderError | undefined;
+      try {
+        summary = await agent(
+          dir,
+          builder,
+          true,
+          scope + correction,
+          true,
+          selected,
+          approval.paths,
+        );
+      } catch (error) {
+        if (!(error instanceof ProviderError)) throw error;
+        failure = error;
+      }
+      // Even a failed provider may have written partial or unauthorized files.
       const revision = tree();
       files = git("diff", "--no-renames", "--name-only", "-z", base, revision)
         .split("\0")
         .filter(Boolean);
       if (
         git("rev-parse", "HEAD") !== base ||
-        !files.length ||
         files.some((p) => !matchesApprovedScope(p, approval.paths))
       )
-        throw Error(
-          "Empty, committed or out-of-scope changes. Inspect locally.",
+        throw Error("Committed or out-of-scope changes. Inspect locally.");
+      if (failure) throw failure;
+      if (!files.length)
+        throw new ProviderError(
+          "Builder returned no changes. Inspect locally.",
         );
       phase = "verification";
       try {

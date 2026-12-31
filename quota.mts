@@ -117,6 +117,23 @@ export function parseBalance(
   return result;
 }
 
+/** Percentage points since this call began, including concurrent account use. */
+export function spendHold(
+  start: Balance,
+  current: Balance | null,
+): string | undefined {
+  if (!current) return "Quota unavailable";
+  if (start.weekly - current.weekly >= 5)
+    return "Weekly balance fell by at least 5 points";
+  if (
+    start.fiveHour !== null &&
+    current.fiveHour !== null &&
+    start.fiveHour - current.fiveHour >= 15
+  )
+    return "Five-hour balance fell by at least 15 points";
+  return reason(current);
+}
+
 export function reason(b: Balance | null): string | undefined {
   if (!b) return "Quota unavailable";
   if (b.weekly <= 30) return "Weekly reserve reached";

@@ -113,7 +113,9 @@ export function briefing(root: string, ack?: string): string {
         id: batchId,
         resilient: Boolean(manifest.resilient),
         ...(manifest.exclude?.length ? { exclude: manifest.exclude } : {}),
-        tokenLimit: manifest.tokenLimit ?? 50000,
+        ...(manifest.quotaBudget
+          ? { quotaBudget: true }
+          : { tokenLimit: manifest.tokenLimit ?? 50000 }),
         morning: existsSync(morningPath) ? morningPath : undefined,
         ...(skipped.length ? { skipped } : {}),
         ...(blocked.length ? { blocked } : {}),

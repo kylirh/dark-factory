@@ -1,8 +1,13 @@
 /** One local calendar event for one immutable approval. No shell or polling. */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { isProvider, PROVIDERS, type Provider } from "./agents.mts";
-import { QuotaSkip } from "./quota.mts";
+import {
+  ProviderError,
+  isProvider,
+  PROVIDERS,
+  type Provider,
+} from "./agents.mts";
+import { balance, spendHold, QuotaSkip } from "./quota.mts";
 import { VerificationError } from "./queue.mts";
 import type { RouteRestrictions } from "./routing.mts";
 
@@ -128,6 +133,7 @@ interface Batch {
   hashes: string[];
   model?: string;
   tokenLimit?: number;
+  quotaBudget?: boolean;
   resilient?: boolean;
   exclude?: Provider[];
   mergeLowRisk?: boolean;
@@ -238,7 +244,7 @@ export async function overnight(
       ids: [id, ...extraIds],
       at,
       hashes: [],
-      tokenLimit,
+      ...(resilient && !sawTokens ? { quotaBudget: true } : { tokenLimit }),
       ...(resilient ? { resilient: true } : {}),
       ...(mergeLowRisk ? { mergeLowRisk: true } : {}),
       ...(exclude.length ? { exclude } : {}),
@@ -268,7 +274,12 @@ export async function overnight(
     tokenLimit > 125000
   )
     throw Error("Choose a token threshold from 1 to 125000.");
-  const limitLabel = tokenLimit.toLocaleString("en-US");
+  const adaptive = batch.quotaBudget === true;
+  if (adaptive && (!resilient || batch.tokenLimit !== undefined))
+    throw Error("Conflicting batch budgets.");
+  const limitLabel = adaptive
+    ? "Live quota"
+    : tokenLimit.toLocaleString("en-US");
   const stamp = digest(batch);
   if (
     ids[0] !== id ||
@@ -343,16 +354,22 @@ export async function overnight(
       "waiting until",
       new Date(at).toString(),
       limitLabel,
-      resilient ? "per-provider token threshold" : "token threshold",
+      adaptive
+        ? "per provider"
+        : resilient
+          ? "per-provider token threshold"
+          : "token threshold",
     );
     return;
   }
   const notes = [
     "# Overnight results",
     new Date().toString(),
-    (resilient
-      ? "Mode resilient · Per-provider token threshold " + limitLabel
-      : "Token threshold " + limitLabel) +
+    (adaptive
+      ? "Mode resilient · Live quota per provider"
+      : resilient
+        ? "Mode resilient · Per-provider token threshold " + limitLabel
+        : "Token threshold " + limitLabel) +
       (exclude.length ? " · excluded: " + exclude.join(", ") : "") +
       (mergeLowRisk ? " · merge-low-risk" : ""),
   ];
@@ -367,11 +384,12 @@ export async function overnight(
       : Date.now() >= at + startWindowMs
         ? "Missed start window"
         : "";
+  const paused: Partial<Record<Provider, string>> = {};
   const currentRestrictions = (): RouteRestrictions | undefined => {
-    const blocked: Partial<Record<Provider, string>> = {};
+    const blocked: Partial<Record<Provider, string>> = { ...paused };
     for (const provider of exclude)
       blocked[provider] = "Excluded for this batch";
-    if (resilient) {
+    if (resilient && !adaptive) {
       for (const provider of PROVIDERS) {
         if (blocked[provider]) continue;
         const used = providerTokens[provider] ?? 0;
@@ -388,7 +406,8 @@ export async function overnight(
     const providerLines = PROVIDERS.flatMap((provider) => {
       const used = providerTokens[provider] ?? 0;
       const isExcluded = exclude.includes(provider);
-      const isRetired = resilient && !isExcluded && used >= tokenLimit;
+      const isRetired =
+        resilient && !adaptive && !isExcluded && used >= tokenLimit;
       if (!used && !isExcluded) return [];
       const tag = isExcluded
         ? " (excluded)"
@@ -476,7 +495,11 @@ export async function overnight(
           total += entry.tokens;
           providerTokens[entry.provider] =
             (providerTokens[entry.provider] ?? 0) + entry.tokens;
-          if (resilient && providerTokens[entry.provider]! >= tokenLimit) {
+          if (
+            resilient &&
+            !adaptive &&
+            providerTokens[entry.provider]! >= tokenLimit
+          ) {
             const used = providerTokens[entry.provider]!;
             holds.add(
               `${entry.provider}: Batch provider token threshold reached (${used.toLocaleString("en-US")}/${limitLabel})`,
@@ -492,12 +515,42 @@ export async function overnight(
       for (const item of decision?.excluded ?? []) holds.add(item);
       const choice = decision?.selected;
       const tokenText = ranProvider ? (usageInfo?.label ?? "unknown") : "0";
+      // Scheduled jobs have exactly one builder and no correction or review.
+      const isolatedCall =
+        adaptive && ranProvider && choice && isProvider(choice.provider);
+      if (isolatedCall) {
+        const provider: Provider = choice.provider;
+        const before = JSON.parse(
+          readFileSync(join(folder, "quota.jsonl"), "utf8").trim(),
+        );
+        if (before.role !== provider || !before.remaining)
+          throw Error("Quota record mismatch.");
+        const after = await balance(provider);
+        const hold =
+          spendHold(before.remaining, after) ??
+          (jobError instanceof ProviderError
+            ? "Provider call failed"
+            : !usageInfo || usageInfo.unknown
+              ? "Usage unavailable"
+              : undefined);
+        writeFileSync(
+          join(folder, "quota-after.json"),
+          JSON.stringify({ provider, after, hold }) + "\n",
+        );
+        if (hold) {
+          paused[provider] = hold;
+          holds.add(provider + ": " + hold);
+        }
+      }
       if (jobError) {
         const isolated =
-          resilient &&
-          jobError instanceof VerificationError &&
-          Boolean(usageInfo) &&
-          !usageInfo!.unknown;
+          (isolatedCall &&
+            (jobError instanceof ProviderError ||
+              jobError instanceof VerificationError)) ||
+          (resilient &&
+            jobError instanceof VerificationError &&
+            Boolean(usageInfo) &&
+            !usageInfo!.unknown);
         if (!isolated) {
           stop =
             usageInfo?.unknown && jobError instanceof VerificationError
@@ -505,7 +558,12 @@ export async function overnight(
               : String(jobError);
         }
       }
-      if (!stop && ranProvider && (!usageInfo || usageInfo.unknown))
+      if (
+        !stop &&
+        !isolatedCall &&
+        ranProvider &&
+        (!usageInfo || usageInfo.unknown)
+      )
         stop = "Usage unavailable. No further jobs.";
       if (!stop && !resilient && total >= tokenLimit)
         stop = limitLabel + " token threshold reached.";
