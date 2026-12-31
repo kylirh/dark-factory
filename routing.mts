@@ -119,6 +119,7 @@ function recent(samples: Sample[]): Load {
 
 function blockedProviders(a: Approval, restrictions?: RouteRestrictions) {
   const blocked = { ...restrictions?.exclude };
+  if (a.designReviewer) blocked[a.designReviewer] = "Reviewed the design";
   // Codex reads this checkout with shell commands.
   if (/\bdo not run (?:any |shell )?commands\b/i.test(a.brief))
     blocked.codex ??= "Brief prohibits commands needed for local file access";

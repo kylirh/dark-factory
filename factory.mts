@@ -16,6 +16,8 @@ import {
   type RouteRestrictions,
 } from "./routing.mts";
 import { overnight } from "./schedule.mts";
+import { acquire, writeJson } from "./lock.mts";
+import { verifyReviewed } from "./backlog.mts";
 import { agent } from "./agents.mts";
 import { captureScreenshot } from "./screenshot.mts";
 import { createHash } from "node:crypto";
@@ -131,14 +133,13 @@ async function main(): Promise<void> {
     cwd = join(dir, "work"),
     file = join(dir, "job.json");
   if (["schedule", "fire", "cancel"].includes(command)) {
-    const lock = join(root, ".checking");
-    closeSync(openSync(lock, "wx"));
+    const release = acquire(root);
     try {
       await overnight(root, command, id, args, async (folder, restrictions) =>
         runVerified(folder, true, false, restrictions),
       );
     } finally {
-      unlinkSync(lock);
+      release();
     }
     return;
   }
@@ -167,20 +168,13 @@ async function main(): Promise<void> {
     ]);
     git(cwd, "switch", "--quiet", "-c", "factory/" + id, base);
     git(cwd, "remote", "remove", "origin");
-    writeFileSync(
-      file,
-      JSON.stringify(
-        {
-          goal,
-          base,
-          source: sourcePath,
-          issue: ticket?.url,
-          status: "prepared",
-        },
-        null,
-        2,
-      ),
-    );
+    writeJson(file, {
+      goal,
+      base,
+      source: sourcePath,
+      issue: ticket?.url,
+      status: "prepared",
+    });
     if (ticket)
       writeFileSync(
         join(dir, "issue.md"),
@@ -276,7 +270,12 @@ async function main(): Promise<void> {
     console.log(git(target, "status", "--short"));
     return;
   }
-  if (command === "agent" && args.length === 1) {
+  if (
+    command === "agent" &&
+    args.length === 1 &&
+    !job.approval?.designReviewer &&
+    job.designReview === undefined
+  ) {
     await agent(dir, args[0], false);
     return;
   }
@@ -292,23 +291,24 @@ async function main(): Promise<void> {
     command !== "unqueue"
   )
     throw Error(usage);
-  const lock = join(root, ".checking");
-  closeSync(openSync(lock, "wx"));
+  const release = acquire(root);
   const save = (status: string): void => {
     job.status = status;
-    writeFileSync(file, JSON.stringify(job, null, 2));
+    writeJson(file, job);
   };
   try {
     if (readFileSync(file, "utf8") !== JSON.stringify(job, null, 2))
       throw Error("Job changed. Retry.");
     if (job.status === "scheduled") throw Error("Cancel the schedule first.");
     if (command === "unqueue") {
-      if (job.status !== "queued")
-        throw Error("Only a queued job can be unqueued.");
+      if (job.status !== "queued" && job.status !== "parked")
+        throw Error("Only a queued or parked job can be unqueued.");
       delete job.approval;
+      delete job.designReview;
       save("prepared");
       return;
     }
+    if (job.status === "parked") throw Error("Unqueue the parked job first.");
     if (queued && job.status !== "queued")
       throw Error("Job is no longer queued.");
     if (!queued && job.status === "queued")
@@ -322,13 +322,15 @@ async function main(): Promise<void> {
       return;
     }
     if (execute) {
+      if (job.designReview !== undefined || job.approval?.designReviewer)
+        throw Error("Reviewed designs require the approved queue.");
       await agent(dir, args[0], true);
       if (args[0] === "codex") save("needs-check");
       return;
     }
     await runVerified(dir, queued, skipInstall);
   } finally {
-    unlinkSync(lock);
+    release();
   }
 }
 
@@ -343,7 +345,7 @@ async function runVerified(
   const job = JSON.parse(readFileSync(file, "utf8"));
   const save = (status: string): void => {
     job.status = status;
-    writeFileSync(file, JSON.stringify(job, null, 2));
+    writeJson(file, job);
   };
   try {
     const lockHash = (): string | null => {
@@ -455,6 +457,8 @@ async function runVerified(
         );
     };
     if (queued) {
+      if (job.designReview !== undefined || job.approval?.designReviewer)
+        verifyReviewed(dir, job);
       await executeJob(
         dir,
         job.approval,

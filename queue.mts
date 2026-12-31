@@ -41,12 +41,13 @@ export interface Approval {
   strategy?: Strategy;
   model?: string;
   reviewer?: Provider;
+  designReviewer?: Provider;
   fix: boolean;
   review: boolean;
   screenshot?: boolean;
 }
 
-function isValidScopePattern(pattern: string): boolean {
+export function isValidScopePattern(pattern: string): boolean {
   if (pattern.endsWith("/**") || pattern.endsWith("/*")) {
     const prefix = pattern.slice(0, pattern.lastIndexOf("/"));
     return (

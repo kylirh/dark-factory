@@ -12,6 +12,7 @@ import {
   rmSync,
   writeFileSync,
   readFileSync,
+  realpathSync,
   copyFileSync,
   existsSync,
 } from "node:fs";
@@ -36,6 +37,8 @@ function mockBalance(dir: string): void {
   );
 }
 const FACTORY_FILES = [
+  "backlog.mts",
+  "lock.mts",
   "routing.mts",
   "agents.mts",
   "progress.mts",
@@ -152,6 +155,44 @@ test("isolates jobs, stops at failures, and invalidates stale checks", (t) => {
   assert.match(cli("status").stdout, /recheck/);
   assert.match(cli("review", "job").stdout, /new.ts/);
   assert.equal(readFileSync(join(repo, "note"), "utf8"), "private\n");
+});
+
+test("unqueue clears parked review and next rejects a changed design before routing", (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "parked-")));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const f of FACTORY_FILES)
+    copyFileSync(join(import.meta.dirname, f), join(dir, f));
+  mockBalance(dir);
+  const job = join(dir, "runs", "test");
+  mkdirSync(job, { recursive: true });
+  const file = join(job, "job.json");
+  const state = {
+    goal: "One change",
+    source: join(dir, "../dark-war"),
+    issue: "https://github.com/kylirh/dark-war/issues/1",
+    base: "a".repeat(40),
+    status: "queued",
+    approval: { ...approve("One change", ["a.ts"]), designReviewer: "claude" },
+    designReview: { token: "test", digest: "changed" },
+  };
+  writeFileSync(join(job, "brief.md"), state.goal);
+  writeFileSync(file, JSON.stringify(state, null, 2));
+  const run = (...args: string[]) =>
+    spawnSync(process.execPath, ["factory.mts", ...args], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+  const result = run("next", "--run-included");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /changed design approval/);
+  assert.ok(!existsSync(join(job, "routing.json")));
+  state.status = "parked";
+  writeFileSync(file, JSON.stringify(state, null, 2));
+  assert.equal(run("unqueue", "test").status, 0);
+  const prepared = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(prepared.status, "prepared");
+  assert.equal(prepared.approval, undefined);
+  assert.equal(prepared.designReview, undefined);
 });
 
 test("a queued issue spends only approved calls and blocks unexpected edits", (t) => {
