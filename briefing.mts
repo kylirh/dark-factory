@@ -55,6 +55,9 @@ export function briefing(root: string, ack?: string): string {
       issue: job.issue,
       status: job.status,
       goal: job.goal.slice(0, 180),
+      routing: read("routing.json")
+        ? JSON.parse(read("routing.json")).selected
+        : undefined,
       usage,
       files: report.match(/^Files (.*)$/m)?.[1],
       result: report.split("\n")[0],

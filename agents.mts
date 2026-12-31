@@ -4,8 +4,13 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 
-export type Provider = "codex" | "claude" | "gemini";
-export const PROVIDERS: readonly Provider[] = ["codex", "claude", "gemini"];
+export type Provider = "codex" | "claude" | "gemini" | "grok";
+export const PROVIDERS: readonly Provider[] = [
+  "codex",
+  "claude",
+  "gemini",
+  "grok",
+];
 
 export function isProvider(value: string): value is Provider {
   return (PROVIDERS as readonly string[]).includes(value);
@@ -29,6 +34,8 @@ function sumUsage(usage: Record<string, unknown>): number | undefined {
     usage.output_tokens,
     usage.cache_creation_input_tokens,
     usage.cache_read_input_tokens,
+    usage.inputTokens,
+    usage.outputTokens,
     usage.promptTokens,
     usage.completionTokens,
     usage.promptTokenCount,
@@ -88,8 +95,9 @@ export async function agent(
   run: boolean,
   extra = "",
   builder = role === "codex",
+  choice?: { model: string; effort: string },
 ): Promise<string> {
-  if (!isProvider(role)) throw Error("Choose codex, claude or gemini.");
+  if (!isProvider(role)) throw Error("Choose codex, claude, gemini or grok.");
   const brief = readFileSync(join(dir, "brief.md"), "utf8") + "\n" + extra;
   const task = builder
     ? "Implement one scoped local change. Do not purchase credits, change billing, contact other agents, commit, push or deploy. Return changes and verification in 150 words.\n" +
@@ -99,7 +107,7 @@ export async function agent(
       "\n" +
       readFileSync(join(dir, "evidence.md"), "utf8");
   const prompt =
-    role !== "gemini"
+    role !== "gemini" && role !== "grok"
       ? task
       : (builder
           ? "Use only built-in workspace file read, search and edit tools. Shell commands (including Bash, git, cat and tests) are unavailable. Start with the file reader. Do not request permission. The factory handles verification.\n"
@@ -111,7 +119,13 @@ export async function agent(
     console.log(prompt);
     return prompt;
   }
-  const { cli, flags, env } = provider(dir, role, builder);
+  const { cli, flags, env } = provider(
+    dir,
+    role,
+    builder,
+    choice?.model,
+    choice?.effort,
+  );
   const remaining = await balance(role);
   const skip = reason(remaining);
   appendFileSync(
@@ -124,6 +138,7 @@ export async function agent(
     join(dir, "calls.jsonl"),
     JSON.stringify({
       role,
+      model: choice?.model,
       mode: builder ? "build" : "review",
       start,
       bytes: Buffer.byteLength(prompt),
@@ -161,6 +176,20 @@ export async function agent(
       output.status ?? "interrupted",
     ].join(" ") + "\n",
   );
+  if (role === "grok" && output.status === 0) {
+    const result = JSON.parse(output.stdout);
+    if (
+      result.is_error ||
+      result.isError ||
+      result.error ||
+      (result.subtype && result.subtype !== "success") ||
+      typeof result.result !== "string" ||
+      !result.result.trim()
+    )
+      throw Error(
+        "Grok did not return a successful result. Inspect the run log.",
+      );
+  }
   if (role === "gemini" && output.stdout?.trimStart().startsWith("{")) {
     const result = JSON.parse(output.stdout);
     if (result.denied_actions?.length)
@@ -178,23 +207,75 @@ export async function agent(
   return parsed.text;
 }
 
-function provider(dir: string, role: Provider, builder: boolean) {
-  const google = role === "gemini",
-    claude = role === "claude";
+export function cleanEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env))
     if (
-      /^(OPENAI_|ANTHROPIC_|CLAUDE_CODE_USE_|CODEX_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GENAI_USE_VERTEXAI|GH_TOKEN|GITHUB_TOKEN)/.test(
+      /^(XAI_|GROK_|CURSOR_|OPENAI_|ANTHROPIC_|CLAUDE_CODE_USE_|CODEX_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GENAI_USE_VERTEXAI|GH_TOKEN|GITHUB_TOKEN)/.test(
         key,
       )
     )
       delete env[key];
-  const model = env.FACTORY_GEMINI_MODEL ?? "";
+  return env;
+}
+function provider(
+  dir: string,
+  role: Provider,
+  builder: boolean,
+  selected?: string,
+  effort = "low",
+) {
+  const google = role === "gemini",
+    claude = role === "claude";
+  const env = cleanEnv();
+  const model = selected ?? env.FACTORY_GEMINI_MODEL ?? "gemini-4-neon-low";
   if (google && !/^gemini-[\w.-]+$/i.test(model))
     throw Error(
       "Set FACTORY_GEMINI_MODEL from agy models after verifying subscription and overage settings.",
     );
   const cli = google ? "agy" : role;
+  if (role === "grok") {
+    const auth = spawnSync(cli, ["whoami", "--format", "json"], {
+      env,
+      cwd: dir,
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    let signedIn = false;
+    try {
+      const account = JSON.parse(auth.stdout);
+      signedIn =
+        auth.status === 0 &&
+        account.isAuthenticated === true &&
+        account.hasAccessToken === true &&
+        account.hasRefreshToken === true;
+    } catch {
+      // Missing CLI or unrecognized login response.
+    }
+    if (!signedIn)
+      throw Error(
+        "Grok subscription login not verified. Run grok login. No job started.",
+      );
+    const flags = [
+      "--model",
+      selected ?? "grok-4.7",
+      "--output-format",
+      "json",
+      "--no-subagents",
+      "--no-memory",
+      "--disable-web-search",
+      "--sandbox",
+      "enabled",
+      "--permission-mode",
+      builder ? "acceptEdits" : "plan",
+      "--tools",
+      builder ? "Read,Glob,Grep,Edit,Write" : "",
+      "--max-turns",
+      builder ? "12" : "1",
+      "-p",
+    ];
+    return { cli, flags, env };
+  }
   const auth = spawnSync(
     cli,
     google
@@ -240,9 +321,9 @@ function provider(dir: string, role: Provider, builder: boolean) {
       ? [
           "-p",
           "--model",
-          "sonnet",
+          selected ?? "sonnet",
           "--effort",
-          "low",
+          effort,
           "--output-format",
           "json",
           "--tools",
@@ -256,8 +337,9 @@ function provider(dir: string, role: Provider, builder: boolean) {
       : [
           "exec",
           "--ephemeral",
+          ...(selected ? ["--model", selected] : []),
           "-c",
-          "model_reasoning_effort=low",
+          "model_reasoning_effort=" + effort,
           "--sandbox",
           builder ? "workspace-write" : "read-only",
           "--ignore-user-config",
@@ -267,8 +349,8 @@ function provider(dir: string, role: Provider, builder: boolean) {
 }
 
 /** Check subscription login and CLI syntax without starting a model. */
-export function preflight(dir: string, role: Provider): string {
-  const { cli, flags, env } = provider(dir, role, true);
+export function preflight(dir: string, role: Provider, model?: string): string {
+  const { cli, flags, env } = provider(dir, role, true, model);
   const help = spawnSync(
     cli,
     role === "codex" ? [...flags.slice(0, -1), "--help"] : ["--help"],

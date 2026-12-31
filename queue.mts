@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { route, record, type Strategy } from "./routing.mts";
 import { QuotaSkip } from "./quota.mts";
 import { agent, isProvider, type Provider } from "./agents.mts";
 
@@ -29,7 +30,9 @@ export interface Approval {
   brief: string;
   paths: string[];
   queued: number;
-  builder: Provider;
+  builder: Provider | "auto";
+  strategy?: Strategy;
+  model?: string;
   reviewer?: Provider;
   fix: boolean;
   review: boolean;
@@ -73,7 +76,9 @@ export function matchesApprovedScope(
 
 export function approve(brief: string, args: string[]): Approval {
   const paths: string[] = [];
-  let builder: Provider = "codex";
+  let builder: Approval["builder"] = "auto";
+  let strategy: Strategy = "balanced",
+    model: string | undefined;
   let reviewer: Provider | undefined;
   let fix = false;
   let screenshot = false;
@@ -84,15 +89,24 @@ export function approve(brief: string, args: string[]): Approval {
     else if (a === "--claude-builder") builder = "claude";
     else if (a === "--gemini-builder") builder = "gemini";
     else if (a === "--review") reviewer = "claude";
-    else if (a === "--builder") {
+    else if (a === "--model") {
+      model = args[++i];
+      if (!model || !/^[a-z0-9][a-z0-9.-]*$/i.test(model))
+        throw Error("Invalid model");
+    } else if (a === "--strategy") {
+      const value = args[++i];
+      if (value !== "quality" && value !== "economy" && value !== "balanced")
+        throw Error("Invalid strategy");
+      strategy = value;
+    } else if (a === "--builder") {
       const nextArg = args[++i];
-      if (!nextArg || !isProvider(nextArg))
-        throw Error("Expected --builder codex|claude|gemini.");
+      if (nextArg !== "auto" && (!nextArg || !isProvider(nextArg)))
+        throw Error("Expected --builder codex|claude|gemini|grok.");
       builder = nextArg;
     } else if (a === "--reviewer") {
       const nextArg = args[++i];
       if (!nextArg || !isProvider(nextArg))
-        throw Error("Expected --reviewer codex|claude|gemini.");
+        throw Error("Expected --reviewer codex|claude|gemini|grok.");
       reviewer = nextArg;
     } else if (a.startsWith("--")) {
       throw Error("Unknown approve flag: " + a);
@@ -111,6 +125,8 @@ export function approve(brief: string, args: string[]): Approval {
   return {
     brief,
     builder,
+    strategy,
+    model,
     ...(reviewer ? { reviewer } : {}),
     paths,
     queued: Date.now(),
@@ -150,7 +166,9 @@ export async function executeJob(
       encoding: "utf8",
       maxBuffer: 8000000,
     }).trimEnd();
-  const builder: Provider = approval.builder ?? "codex";
+  let builder = approval.builder;
+  let selected: Awaited<ReturnType<typeof route>>["selected"] | undefined;
+  let passed = false;
   const reviewer: Provider | undefined =
     approval.reviewer ?? (approval.review ? "claude" : undefined);
   const scope =
@@ -170,6 +188,16 @@ export async function executeJob(
         "# " + result,
         approval.brief,
         "Builder " + builder + (reviewer ? " · Reviewer " + reviewer : ""),
+        selected
+          ? "Model " +
+            selected.model +
+            " · " +
+            selected.task +
+            " · " +
+            selected.strategy +
+            " · score " +
+            selected.score
+          : "",
         existsSync(join(dir, "usage.log"))
           ? readFileSync(join(dir, "usage.log"), "utf8")
           : "Usage unknown",
@@ -197,11 +225,31 @@ export async function executeJob(
       tree() !== git("rev-parse", base + "^{tree}")
     )
       throw Error("Brief or checkout changed after approval.");
+    const decision = await route(dir, approval);
+    writeFileSync(join(dir, "routing.json"), JSON.stringify(decision, null, 2));
+    selected = decision.selected;
+    if (!selected)
+      throw new QuotaSkip(
+        "No eligible model for " +
+          builder +
+          " " +
+          (approval.model ?? decision.task) +
+          ". " +
+          decision.excluded.join(", "),
+      );
+    builder = selected.provider;
     let correction = "";
     for (let attempt = 0; ; attempt++) {
       phase = attempt ? "correction" : "implementation";
       calls++;
-      summary = await agent(dir, builder, true, scope + correction, true);
+      summary = await agent(
+        dir,
+        builder,
+        true,
+        scope + correction,
+        true,
+        selected,
+      );
       const revision = tree();
       files = git("diff", "--no-renames", "--name-only", "-z", base, revision)
         .split("\0")
@@ -260,6 +308,7 @@ export async function executeJob(
     const result = needsReview ? "review-required" : "ready-for-inspection";
     save(result);
     report(result);
+    passed = true;
   } catch (e) {
     if (e instanceof QuotaSkip && !existsSync(join(dir, "calls.jsonl"))) {
       save("skipped");
@@ -269,5 +318,25 @@ export async function executeJob(
     save("blocked");
     report("Blocked during " + phase + " — " + String(e));
     throw e;
+  } finally {
+    if (selected && existsSync(join(dir, "calls.jsonl"))) {
+      const lines = existsSync(join(dir, "usage.log"))
+        ? readFileSync(join(dir, "usage.log"), "utf8")
+            .split("\n")
+            .filter((l) => l.includes(" build "))
+        : [];
+      const counts = lines.map((l) =>
+        Number(l.split(" tokens ")[1]?.split(" ")[0].replaceAll(",", "")),
+      );
+      record(dir, {
+        ...selected,
+        ok: passed,
+        ms: Date.now() - start,
+        tokens:
+          counts.length && counts.every(Number.isFinite)
+            ? counts.reduce((a, b) => a + b)
+            : undefined,
+      });
+    }
   }
 }

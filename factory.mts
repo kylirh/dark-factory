@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Local jobs for trusted repositories. No daemon, push, merge, or unapproved model calls. */
 import { issue, approve, next, executeJob } from "./queue.mts";
+import { discover, route, record } from "./routing.mts";
 import { overnight } from "./schedule.mts";
 import { agent } from "./agents.mts";
 import { captureScreenshot } from "./screenshot.mts";
@@ -21,7 +22,7 @@ import { resolve, join } from "node:path";
 const root = join(import.meta.dirname, "runs");
 const [command, operand, ...args] = process.argv.slice(2);
 const usage =
-  "factory issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder codex|claude|gemini] [--reviewer codex|claude|gemini] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ...] [--tokens=N] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini [--run-included]";
+  "factory doctor | explain ID | issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder auto|codex|claude|gemini|grok] [--model ID] [--strategy economy|balanced|quality] [--reviewer codex|claude|gemini|grok] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ...] [--tokens=N] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini|grok [--run-included]";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -50,6 +51,10 @@ function snapshot(dir: string): string {
 async function main(): Promise<void> {
   if (!command || command === "help") {
     console.log(usage);
+    return;
+  }
+  if (command === "doctor") {
+    console.log(JSON.stringify(await discover(import.meta.dirname), null, 2));
     return;
   }
   if (command === "status") {
@@ -162,6 +167,11 @@ async function main(): Promise<void> {
   }
   const job = JSON.parse(readFileSync(file, "utf8"));
   const brief = readFileSync(join(dir, "brief.md"), "utf8");
+  if (command === "explain") {
+    if (!job.approval) throw Error("Approve the job first.");
+    console.log(JSON.stringify(await route(dir, job.approval), null, 2));
+    return;
+  }
   if (queued && operand !== "--run-included") {
     console.log(id, job.approval);
     return;
@@ -223,6 +233,7 @@ async function main(): Promise<void> {
         "git apply --3way failed. Resolve or rebase manually:\n" +
           (applied.stderr || applied.stdout),
       );
+    record(dir, { applied: true });
     console.log("Applied verified patch to", target);
     console.log(git(target, "status", "--short"));
     return;

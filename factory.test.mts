@@ -18,6 +18,13 @@ import {
 
 // Replace the CLI readers only in temporary copies. No access to real accounts.
 function mockBalance(dir: string): void {
+  mkdirSync(join(dir, ".codex"));
+  writeFileSync(
+    join(dir, ".codex", "models_cache.json"),
+    JSON.stringify({
+      models: [{ slug: "gpt-test-astra", visibility: "list" }],
+    }),
+  );
   const src = readFileSync(join(import.meta.dirname, "quota.mts"), "utf8");
   writeFileSync(
     join(dir, "quota.mts"),
@@ -29,6 +36,7 @@ function mockBalance(dir: string): void {
   );
 }
 const FACTORY_FILES = [
+  "routing.mts",
   "agents.mts",
   "factory.mts",
   "queue.mts",
@@ -166,14 +174,28 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     "--allow-empty",
   );
   const mock = (name: string, s: string) =>
-    writeFileSync(join(dir, name), "#!/bin/sh\n" + s + "\n", { mode: 0o755 });
+    writeFileSync(
+      join(dir, name),
+      "#!/bin/sh\n" +
+        (name === "agy" || name === "grok"
+          ? `
+if [ "$1" = models ];then echo "gemini-test-medium";echo "gemini-test-high";echo "  * grok-4.7";exit;fi
+if [ "$1" = --help ];then echo "--model --settings --mode --sandbox --disable-slash-commands --output-format --print-timeout --no-subagents --no-memory --disable-web-search --permission-mode --tools --max-turns";exit;fi
+`
+          : "") +
+        s +
+        "\n",
+      { mode: 0o755 },
+    );
+  mock("grok", "exit 1");
   mock(
     "gh",
     `echo '{"title":"Audit","state":"OPEN","url":"https://github.com/test/project/issues/503","body":"untrusted words"}'`,
   );
   mock(
     "codex",
-    `if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi
+    `case "$*" in *--help*) exit;; esac
+ if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi
  cat > ../received
  echo change >> result
  echo 'tokens used 42' >&2`,
@@ -225,12 +247,16 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     0,
   );
   run("approve", "fix", "result");
+  const explanation = JSON.parse(run("explain", "fix"));
+  assert.equal(explanation.selected.provider, "gemini");
+  assert.equal(explanation.selected.model, "gemini-test-medium");
+  assert.equal(existsSync(job("fix", "calls.jsonl")), false);
   run("unqueue", "fix");
   assert.match(run("next"), /empty/);
-  run("approve", "fix", "result", "--fix", "--review");
-  run("approve", "outside", "another");
+  run("approve", "fix", "result", "--fix", "--review", "--builder", "codex");
+  run("approve", "outside", "another", "--builder", "codex");
   run("approve", "edited", "result");
-  run("approve", "risk", "result", "server/game.ts");
+  run("approve", "risk", "result", "server/game.ts", "--builder", "codex");
   assert.match(run("next"), /fix/);
   assert.equal(existsSync(job("fix", "calls.jsonl")), false);
   writeFileSync(job("fix", "fail"), "");
@@ -303,7 +329,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     "tamper",
   ]) {
     const ids = [id, id + "-b", id + "-c"];
-    if (id === "night") ids.push(id + "-d", id + "-e");
+    if (id === "night") ids.push(id + "-d", id + "-e", id + "-f");
     mock(
       "codex",
       `if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi
@@ -323,15 +349,17 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
         }).trim(),
         "Add result",
       );
-      run("approve", name, "result");
+      if (id === "night")
+        run("approve", name, "result", "--model", "gpt-test-astra");
+      else run("approve", name, "result", "--builder", "codex");
     }
     assert.notEqual(cli("schedule", id, time, id, "--run-included").status, 0);
     assert.notEqual(cli("schedule", id, time).status, 0);
     if (id === "night")
       assert.match(
-        cli("schedule", id, time, ...ids.slice(1), "sixth", "--run-included")
+        cli("schedule", id, time, ...ids.slice(1), "seventh", "--run-included")
           .stderr,
-        /one to five/,
+        /one to six/,
       );
     if (id === "extended")
       assert.notEqual(
@@ -359,7 +387,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
     );
     assert.notEqual(fire(id, 2).status, 0);
     const report = readFileSync(job(id, "morning.md"), "utf8");
-    if (id === "night") assert.match(report, /Known tokens 210/);
+    if (id === "night") assert.match(report, /Known tokens 252/);
     if (id === "reserve") {
       assert.match(report, /Weekly reserve/);
       assert.match(report, /Known tokens 84/);
@@ -382,7 +410,8 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   }
   mock(
     "codex",
-    `if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi
+    `case "$*" in *--help*) exit;; esac
+ if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi
  mkdir server;echo change > server/game.ts`,
   );
   assert.match(run("next", "--run-included"), /review-required/);
@@ -390,7 +419,7 @@ test("a queued issue spends only approved calls and blocks unexpected edits", (t
   assert.match(run("next", "--run-included"), /empty/);
 });
 
-test("supports 3-agent routing, glob scopes, sensitive path guards, screenshots, and apply", (t) => {
+test("supports multi-provider routing, glob scopes, sensitive path guards, screenshots, and apply", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "relay-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const f of FACTORY_FILES)
@@ -415,7 +444,19 @@ test("supports 3-agent routing, glob scopes, sensitive path guards, screenshots,
   );
   const base = git("rev-parse", "HEAD");
   const mock = (name: string, s: string) =>
-    writeFileSync(join(dir, name), "#!/bin/sh\n" + s + "\n", { mode: 0o755 });
+    writeFileSync(
+      join(dir, name),
+      "#!/bin/sh\n" +
+        (name === "agy" || name === "grok"
+          ? `
+if [ "$1" = models ];then echo "gemini-test-medium";echo "gemini-test-high";echo "  * grok-4.7";exit;fi
+if [ "$1" = --help ];then echo "--model --settings --mode --sandbox --disable-slash-commands --output-format --print-timeout --no-subagents --no-memory --disable-web-search --permission-mode --tools --max-turns";exit;fi
+`
+          : "") +
+        s +
+        "\n",
+      { mode: 0o755 },
+    );
   mock(
     "npm",
     `if [ "$1" = run ] && [ "$2" = build:web ]; then mkdir -p apps/web/dist && echo '<h1>Dark War</h1>' > apps/web/dist/index.html; fi`,
@@ -462,7 +503,11 @@ printf '\\211PNG\\r\\n\\032\\nfake' > "$out"
       env: {
         ...process.env,
         FACTORY_GEMINI_MODEL: "gemini-4-neon-medium",
+        HOME: dir,
         FACTORY_BROWSER: fakeBrowser,
+        XAI_API_KEY: "test-only",
+        GROK_API_KEY: "test-only",
+        CURSOR_API_KEY: "test-only",
         PATH: dir + ":" + process.env.PATH,
       },
     });
@@ -518,6 +563,36 @@ printf '\\211PNG\\r\\n\\032\\nfake' > "$out"
   assert.match(report, /gemini build .* tokens 100/);
   assert.match(report, /codex review .* tokens 19/);
   assert.match(report, /Screenshot .*web\.png/);
+
+  mock(
+    "grok",
+    `[ -z "$XAI_API_KEY$GROK_API_KEY$CURSOR_API_KEY" ] || exit 4
+if [ "$1" = whoami ]; then echo '{"isAuthenticated":true,"hasAccessToken":true,"hasRefreshToken":true}'; exit; fi
+case "$*" in
+ *acceptEdits*) grep -q 'Only edit files matching' || exit 5; echo 'updated' > README.md ;;
+ *plan*) grep -q 'Review the supplied text' || exit 6 ;;
+ *) exit 7 ;;
+esac
+echo '{"result":"Done","is_error":false,"usage":{"inputTokens":30,"outputTokens":7}}'`,
+  );
+  mock("claude", "exit 1");
+  run("new", "trial", repo, base, "Update documentation");
+  run("approve", "trial", "README.md", "--model", "grok-4.7");
+  run("next", "--run-included");
+  assert.match(
+    readFileSync(job("trial", "usage.log"), "utf8"),
+    /grok build .* tokens 37/,
+  );
+  run("agent", "combat", "grok", "--run-included");
+  assert.match(
+    readFileSync(job("combat", "usage.log"), "utf8"),
+    /grok review .* tokens 37/,
+  );
+  mock("grok", `echo '{"isAuthenticated":false}'`);
+  assert.match(
+    cli("agent", "combat", "grok", "--run-included").stderr,
+    /login not verified/,
+  );
 
   run("new", "denied", repo, base, "Denied command");
   run("approve", "denied", "result", "--builder", "gemini");
@@ -672,4 +747,115 @@ test("Claude requires complete credit evidence from a settled screen", () => {
     reason(parseBalance("claude", limits + "Usage\x1b[0mcredits are off")),
     undefined,
   );
+});
+
+test("Grok weekly usage requires current limits and disabled paid usage", () => {
+  const usage = (patch: object) =>
+    parseBalance(
+      "grok",
+      JSON.stringify({
+        status: "ok",
+        period: "weekly",
+        plan: "Pro",
+        usedPercent: 42.5,
+        resetsAt: new Date(Date.now() + 86400000).toISOString(),
+        partialFailure: null,
+        payAsYouGo: { mode: "disabled" },
+        ...patch,
+      }),
+    );
+  assert.deepEqual(usage({}), { weekly: 57.5, fiveHour: null });
+  assert.equal(reason(usage({})), undefined);
+  assert.match(reason(usage({ usedPercent: 70 }))!, /reserve/);
+  for (const payAsYouGo of [undefined, { mode: "enabled" }])
+    assert.match(reason(usage({ payAsYouGo }))!, /pay-as-you-go/);
+  for (const invalid of [
+    { status: "error" },
+    { period: "monthly" },
+    { partialFailure: "error" },
+    { usedPercent: 101 },
+    { resetsAt: "2020-01-01" },
+  ])
+    assert.throws(() => usage(invalid));
+});
+
+import { rank, type Health } from "./routing.mts";
+import { approve } from "./queue.mts";
+test("default discovery honors reserves, manual pins, review independence and strategy", () => {
+  const health: Health[] = [
+    {
+      provider: "claude",
+      remaining: { weekly: 95, fiveHour: 95 },
+      models: ["haiku", "sonnet", "opus"].map((model, tier) => ({
+        model,
+        provider: "claude",
+        tier,
+      })),
+    },
+    {
+      provider: "gemini",
+      remaining: { weekly: 80, fiveHour: 100 },
+      models: [{ model: "gemini-test-medium", provider: "gemini", tier: 1 }],
+    },
+  ];
+  const pick = (...args: string[]) =>
+    rank(approve("Task", args), health).selected;
+  assert.equal(pick("README.md")?.model, "haiku");
+  assert.equal(pick("file.ts")?.model, "sonnet");
+  assert.equal(pick("file.test.ts", "--strategy", "economy")?.model, "haiku");
+  assert.equal(pick("README.md", "--strategy", "quality")?.model, "opus");
+  assert.equal(pick("src/net/a.ts")?.model, "opus");
+  assert.equal(pick("file.ts", "--reviewer", "claude")?.provider, "gemini");
+  assert.equal(pick("file.ts", "--model", "unavailable"), undefined);
+  assert.throws(() => pick("file.ts", "--strategy", "fast"));
+  health[0].remaining!.weekly = 30;
+  assert.equal(pick("file.ts")?.provider, "gemini");
+  assert.equal(pick("file.ts", "--builder", "claude"), undefined);
+  health[1].hold = "signed out";
+  assert.equal(pick("file.ts"), undefined);
+});
+
+test("Grok unlimited stays on hold even with zero spend and a full pool", () => {
+  const b = parseBalance(
+    "grok",
+    JSON.stringify({
+      status: "ok",
+      period: "weekly",
+      plan: "Premium",
+      usedPercent: 0,
+      resetsAt: new Date(Date.now() + 86400000).toISOString(),
+      partialFailure: null,
+      payAsYouGo: { mode: "unlimited", usedCents: 0 },
+    }),
+  );
+  assert.match(reason(b)!, /pay-as-you-go/);
+});
+
+test("comparable check outcomes influence rank without allowing held providers", () => {
+  const a = approve("Fix", ["a.ts"]);
+  const m = { model: "sonnet", tier: 1, provider: "claude" as const };
+  const h: Health[] = [
+    {
+      provider: "claude",
+      remaining: { weekly: 99, fiveHour: 99 },
+      models: [m],
+    },
+    {
+      provider: "gemini",
+      remaining: { weekly: 90, fiveHour: 95 },
+      models: [{ model: "gemini-test-medium", tier: 1, provider: "gemini" }],
+    },
+  ];
+  const failures = [1, 2, 3].map((i) => ({
+    ...m,
+    task: "standard",
+    ms: 50000,
+    tokens: 90000,
+    id: String(i),
+    ok: false,
+  }));
+  assert.equal(rank(a, h).selected.provider, "claude");
+  assert.equal(rank(a, h, failures).selected.provider, "gemini");
+  h[1].hold = "unavailable";
+  assert.equal(rank(a, h, failures).selected.provider, "claude");
 });

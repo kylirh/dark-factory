@@ -8,10 +8,28 @@ A local command-line queue for small, reviewable changes to [Dark War](https://g
 
 - Node.js 24 or newer, Git and npm. No npm install in this repository.
 - GitHub CLI (`gh auth status`) for importing issues. The target checkout needs a GitHub remote.
-- For live calls, sign in to your chosen native CLI (`codex`, `claude`, or `agy`). Manual work and all checks work without AI subscriptions.
+- For live calls, sign in to your chosen native CLI (`codex`, `claude`, `agy`, or `grok`). Manual work and all checks work without AI subscriptions.
 - For optional `--screenshot` verification, Chrome or Chromium (or set `FACTORY_BROWSER`).
 
 Run `node --test factory.test.mts` to check the installation. Run `./factory.mts help` for the command list.
+
+## Automatic selection
+
+Sign in or out with the provider's own CLI. No factory configuration file is required. Use `./factory.mts doctor` for a local readiness report. Use `./factory.mts explain ID` after approval to preview the ranking without spending model tokens. These commands read account information and can take a few seconds.
+
+The default approval permits **any eligible supported provider** to receive the task and access its isolated clone. Pin a provider if the project has sharing restrictions. At execution the factory checks login, available models, remaining allowance and billing holds. It excludes the designated reviewer. A manual provider or model pin never falls back. With no eligible match, the job is skipped. A change in quota immediately before launch also skips the job. There is no retry after a provider call unless you explicitly approved a correction.
+
+| Approval option | Effect |
+| --- | --- |
+| `--strategy balanced` | Default. Prefer a small model for docs, medium for tests and regular code, high for sensitive or broad changes. |
+| `--strategy economy` | Prefer lower expected token use within the task's capability requirements. |
+| `--strategy quality` | Prefer a high tier model. |
+| `--builder claude` | Restrict the builder to Claude, leaving model selection automatic. |
+| `--model sonnet` | Pin a catalog ID or alias. Overrides the tier preference, never billing or quota checks. |
+
+Discovery reads the Codex CLI's local visible model cache, Claude's standard aliases, Gemini effort variants from `agy models` and first-party numeric Grok models from `grok models`. Catalogs can be stale and aliases do not prove entitlement. Tiers are estimates. Codex and Claude receive an effort setting and Gemini uses the model suffix. Account checks cannot predict exact job consumption.
+
+The local score combines task fit, checks passed, available headroom, estimated tokens and elapsed time. The last 20 comparable runs per model inform the ranking. Tokens and timing start influencing estimates after three observations. Applying a verified patch counts as an additional positive signal. `runs/history.jsonl` holds local outcomes, and each job's `routing.json` preserves the decision. Provider token accounting differs. Use these estimates for selection, not billing.
 
 ## First job
 
@@ -44,11 +62,10 @@ An empty queue exits without calling a provider. Each manual invocation handles 
 
 ## One overnight batch on macOS
 
-Choose one to five fresh, independently approved jobs with exact files. Each gets one builder, with no reviewer, correction or automatic retry. Use `--builder gemini` for Antigravity, `--builder claude` for Claude Code or `--builder codex` for Codex. The first job ID identifies the whole batch. The others run in the listed order, even if other jobs are queued.
+Choose one to six fresh, independently approved jobs with exact files. Each gets one builder, with no reviewer, correction or automatic retry. Use `--builder gemini` for Antigravity, `--builder claude` for Claude Code, `--builder grok` for Grok Build or `--builder codex` for Codex. The first job ID identifies the whole batch. The others run in the listed order, even if other jobs are queued.
 
 ```sh
 # Replace the IDs with your queued jobs. Choose a time 1 minute to 24 hours ahead.
-export FACTORY_GEMINI_MODEL=gemini-4-neon-low
 ./factory.mts schedule first "$(date -v+1H +%Y-%m-%dT%H:%M)" second third --run-included
 ./factory.mts status
 # To cancel before the batch starts, run ./factory.mts cancel first
@@ -56,9 +73,9 @@ cat runs/first/overnight.log
 cat runs/first/morning.md
 ```
 
-The factory checks CLI options and logins at scheduling and again at launch. A local LaunchAgent checks the time at login and at the scheduled minute. Keep the Mac signed in, awake, and the factory idle. A late start is allowed for eight hours. A busy lock prevents execution. Check the log and cancel any pending schedule before reapproving it.
+The factory records CLI search paths at scheduling and checks CLI options and logins for each job at execution. A local LaunchAgent checks the time at login and at the scheduled minute. Keep the Mac signed in, awake, and the factory idle. A late start is allowed for eight hours. A busy lock prevents execution. Check the log and cancel any pending schedule before reapproving it.
 
-All five slots share one budget. The batch stops on failure, unknown usage, or 50,000 reported tokens by default. For one batch, place `--tokens=N` immediately before `--run-included` when scheduling (1–125,000). This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Skipped jobs return to prepared and require approval again. The morning report links each attempted job to its checks and patch summary. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
+All six slots share one budget. The batch stops on failure, unknown usage, or 50,000 reported tokens by default. For one batch, place `--tokens=N` immediately before `--run-included` when scheduling (1–125,000). This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Jobs left unstarted by a batch stop return to prepared. Quota skips are marked skipped. The morning report links each attempted job to its checks and patch summary. For model selection details, inspect `runs/<id>/routing.json`. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
 
 ## Cost, scope and review controls
 
@@ -67,8 +84,8 @@ All five slots share one budget. The batch stops on failure, unknown usage, or 5
 | Approval flag                          | Behavior                                                            |
 | -------------------------------------- | ------------------------------------------------------------------- |
 | Exact paths or `dir/*` / `dir/**`      | Scope files allowed; sensitive paths always require exact approval  |
-| `--builder codex\|claude\|gemini`      | Choose the builder CLI (default: `codex`; shorthand `--claude-builder`, `--gemini-builder`) |
-| `--reviewer codex\|claude\|gemini`     | Send the checked patch to an independent reviewer (must differ from builder; shorthand `--review` uses `claude`) |
+| `--builder codex\|claude\|gemini\|grok`      | Choose the builder CLI (default: `auto`; shorthand `--claude-builder`, `--gemini-builder`) |
+| `--reviewer codex\|claude\|gemini\|grok`     | Send the checked patch to an independent reviewer (must differ from builder; shorthand `--review` uses `claude`) |
 | `--fix`                                | Allow one extra builder invocation for a failing type check or test |
 | `--screenshot`                         | Serve `apps/web/dist` locally and capture `runs/<id>/screenshots/web.png` |
 
@@ -76,7 +93,13 @@ Review and correction are opt-in. A job can invoke at most three CLI sessions. E
 
 Changes to GitHub workflows, server, networking, Electron, saves and selected engine files require exact file approval (directory globs cannot authorize them) and trigger a review hold even without a paid call. Inspect `evidence.md` and any findings yourself. A review never grants merge permission.
 
-For Gemini (`agy`) builds or reviews, check `agy login --status` and `agy usage`, disable credit overages, and export `FACTORY_GEMINI_MODEL` with a Gemini ID from `agy models` (e.g. `gemini-4-neon-medium`). You can also preview a packet without running it via `./factory.mts agent docs-1 gemini`.
+For Gemini (`agy`) builds or reviews, check `agy login --status` and `agy usage`, disable credit overages, and optionally pin a Gemini ID from `agy models` with `--model` (e.g. `gemini-4-neon-medium`). You can also preview a packet without running it via `./factory.mts agent docs-1 gemini`.
+
+### Grok Build
+
+Use the [unified Grok Build CLI](https://docs.grok.com/build/cli/reference) (2.x). Run `grok login` with your subscription account on the Mac that will run the job. Check `grok whoami --format json` and `grok usage --json` locally. Keep credentials private and verify the trial is active before approving included usage.
+
+Choose `--builder grok` for a manual or overnight build, or `--reviewer grok` for manual review of another builder's work. Grok builds use only first-party Grok model IDs. The factory requests file tools for builds, an empty tool list for reviews, and disables web search, memory and subagents. Limits are 12 turns per build and one per review. No API key is needed.
 
 ## Subscription reserves
 
@@ -84,6 +107,7 @@ Run `node quota.mts` to read current five-hour and weekly percentages without a 
 
 - Codex reads the ChatGPT account's Codex limits through its app server. The factory requires confirmation that no credits are available.
 - Claude Code uses its interactive `/usage` display through macOS Expect in the already trusted sibling Dark War directory. The reader requests a full redraw after loading and requires explicit confirmation that usage credits are off. A trust prompt, UI change or unavailable display can cause a skip.
+- Grok reports a [weekly limit](https://forum.cursor.com/t/enable-grok-usage-json-for-plan-usage-limits-outside-the-interactive-tui/181335) only. Its five-hour value is null. A missing or stale reset, incomplete usage response, or failure to confirm disabled pay-as-you-go blocks the call. The factory cannot check your trial renewal date.
 - Antigravity reads the Gemini Models group from `agy usage --json`. Factory sessions set `useG1Credits` to false. The full builder or review prompt is passed as one `-p` argument. Local process listings may expose that argument, so keep secrets out of briefs and review evidence.
 
 No automatic purchases, account changes or fallback providers. These are start checks. An active session or simultaneous personal use can cross a reserve. Keep account-level automatic reload disabled separately.
@@ -109,10 +133,10 @@ The Dark War check sequence is `npm ci`, Prettier on changed supported source an
 - `ready-for-inspection` means automated checks passed. Playtest relevant scenarios, inspect the diff and confirm the checked tree in `job.json` matches the intended commit before integrating.
 - `review-required` means a human should inspect the sensitive patch and any independent review findings.
 - `blocked` preserves partial work. Read `report.md`, `checks.log` and the provider logs. Repair manually and use `check`, or prepare a fresh job. The runner never retries authentication, provider errors or failed builds.
-- `calls.jsonl` records invocation starts and modes. `usage.log` records elapsed time, exit status and reported tokens parsed from each provider (`codex` stderr, `claude`/`agy` JSON usage) when available. Unknown usage stays unknown.
+- `calls.jsonl` records invocation starts and modes. `usage.log` records elapsed time, exit status and reported tokens parsed from each provider (`codex` stderr, `claude`/`agy`/`grok` JSON usage) when available. Unknown usage stays unknown.
 
 Use trusted repositories only. File scope is checked **after** generation and before verification. A clone isolates Git history, but npm scripts and local processes can access the host. Do not place secrets in briefs or patches. Keep `runs/` private and remove old clones only after preserving the work. After a crash, confirm no worker is running before removing `runs/.checking`.
 
 ## Morning briefing
 
-The local Codex scheduled check runs at 7 AM on this Mac. It uses `./briefing.mts` to find new builder launches in `runs/*/calls.jsonl`. Empty output means there is nothing to summarize. A cancelled batch, a login failure before launch, or a review alone does not count. A failed builder attempt counts. Only when there is new activity, the helper reads all three providers’ current balances for the report. An idle check and the acknowledgment use local files only. After preparing a report, the scheduled check passes the numeric `through` value back as the only argument to record progress in `runs/.briefed`. The schedule itself is device-specific and does not travel with the repository.
+The local Codex scheduled check runs at 7 AM on this Mac. It uses `./briefing.mts` to find new builder launches in `runs/*/calls.jsonl`. Empty output means there is nothing to summarize. A cancelled batch, a login failure before launch, or a review alone does not count. A failed builder attempt counts. Only when there is new activity, the helper reads all four providers’ current balances for the report. An idle check and the acknowledgment use local files only. After preparing a report, the scheduled check passes the numeric `through` value back as the only argument to record progress in `runs/.briefed`. The schedule itself is device-specific and does not travel with the repository.

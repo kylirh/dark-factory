@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { QuotaSkip } from "./quota.mts";
-import { preflight } from "./agents.mts";
+
 import {
   readFileSync,
   existsSync,
@@ -70,9 +70,6 @@ export function schedule(
     ],
     WorkingDirectory: import.meta.dirname,
     EnvironmentVariables: {
-      ...(bins.includes("agy")
-        ? { FACTORY_GEMINI_MODEL: process.env.FACTORY_GEMINI_MODEL }
-        : {}),
       PATH: [
         dirname(process.execPath),
         ...bins.map((bin) =>
@@ -162,11 +159,11 @@ export async function overnight(
   const stamp = digest(batch);
   if (
     ids[0] !== id ||
-    ids.length > 5 ||
+    ids.length > 6 ||
     new Set(ids).size !== ids.length ||
     ids.some((key) => !/^[a-z0-9][a-z0-9-]{0,62}$/.test(key))
   )
-    throw Error("Choose one to five distinct job IDs.");
+    throw Error("Choose one to six distinct job IDs.");
   if (command === "fire" && args[0] !== stamp) throw Error("Schedule changed.");
   const jobs = ids.map((key) => {
     const folder = join(root, key),
@@ -197,9 +194,13 @@ export async function overnight(
         throw Error(
           "Use fresh, queued, exact-file jobs without review or correction.",
         );
-      bins.add(preflight(folder, a.builder));
     }
-    if (bins.has("agy")) batch.model = process.env.FACTORY_GEMINI_MODEL;
+    for (const bin of ["codex", "claude", "agy", "grok"]) {
+      try {
+        execFileSync("which", [bin], { stdio: "ignore" });
+        bins.add(bin);
+      } catch {}
+    }
     try {
       for (const { job, write } of jobs) {
         job.at = at;
@@ -258,8 +259,6 @@ export async function overnight(
         (batch.model && batch.model !== process.env.FACTORY_GEMINI_MODEL)
       )
         throw Error("Scheduled approval changed.");
-      for (const { folder, job } of jobs)
-        preflight(folder, job.approval.builder);
     }
     for (const { key, folder, job, write } of jobs) {
       if (stop) break;
@@ -286,8 +285,11 @@ export async function overnight(
       const result = JSON.parse(
         readFileSync(join(folder, "job.json"), "utf8"),
       ).status;
+      const choice = JSON.parse(
+        readFileSync(join(folder, "routing.json"), "utf8"),
+      ).selected;
       notes.push(
-        `- [${key}](../${key}/report.md) · ${job.approval.builder} · ${result} · ${tokens ?? "unknown"} tokens · ${Math.round((Date.now() - start) / 1000)}s`,
+        `- [${key}](../${key}/report.md) · ${choice.provider} ${choice.model} · ${result} · ${tokens ?? "unknown"} tokens · ${Math.round((Date.now() - start) / 1000)}s`,
       );
       if (!stop && !tokens) stop = "Usage unavailable. No further jobs.";
       if (!stop && total >= tokenLimit)

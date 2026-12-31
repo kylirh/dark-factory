@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Provider } from "./agents.mts";
 
-export type Balance = { fiveHour: number; weekly: number; hold?: string };
+export type Balance = {
+  fiveHour: number | null;
+  weekly: number;
+  hold?: string;
+};
 export class QuotaSkip extends Error {}
 
 function percent(n: unknown): number {
@@ -44,6 +48,23 @@ export function parseBalance(role: Provider, raw: string): Balance {
     return result;
   }
   const data = JSON.parse(raw);
+  if (role === "grok") {
+    if (
+      data.status !== "ok" ||
+      data.period !== "weekly" ||
+      !data.plan ||
+      data.partialFailure != null ||
+      !(Date.parse(data.resetsAt) > Date.now())
+    )
+      throw Error("Invalid or stale Grok usage");
+    const result: Balance = {
+      fiveHour: null,
+      weekly: 100 - percent(data.usedPercent),
+    };
+    if (data.payAsYouGo?.mode !== "disabled")
+      result.hold = "Grok pay-as-you-go not confirmed disabled";
+    return result;
+  }
   if (role === "gemini") {
     const buckets = data.command.data.groups.find(
       (g: { name: string }) => g.name === "Gemini Models",
@@ -84,7 +105,8 @@ export function parseBalance(role: Provider, raw: string): Balance {
 export function reason(b: Balance | null): string | undefined {
   if (!b) return "Quota unavailable";
   if (b.weekly <= 30) return "Weekly reserve reached";
-  if (b.fiveHour < 20) return "Five-hour allowance below 20%";
+  if (b.fiveHour !== null && b.fiveHour < 20)
+    return "Five-hour allowance below 20%";
   return b.hold;
 }
 
@@ -163,7 +185,7 @@ export async function balance(role: Provider): Promise<Balance | null> {
   const env: NodeJS.ProcessEnv = { ...process.env, TERM: "xterm-256color" };
   for (const key of Object.keys(env))
     if (
-      /^(OPENAI_|ANTHROPIC_|CLAUDE_CODE_USE_|CODEX_API_KEY|GEMINI_API_KEY|GOOGLE_|GH_TOKEN|GITHUB_TOKEN)/.test(
+      /^(XAI_|GROK_|CURSOR_|OPENAI_|ANTHROPIC_|CLAUDE_CODE_USE_|CODEX_API_KEY|GEMINI_API_KEY|GOOGLE_|GH_TOKEN|GITHUB_TOKEN)/.test(
         key,
       )
     )
@@ -178,7 +200,7 @@ export async function balance(role: Provider): Promise<Balance | null> {
             encoding: "utf8",
             timeout: 18000,
           })
-        : spawnSync("agy", ["usage", "--json"], {
+        : spawnSync(role === "grok" ? "grok" : "agy", ["usage", "--json"], {
             env,
             encoding: "utf8",
             timeout: 15000,
@@ -191,12 +213,13 @@ export async function balance(role: Provider): Promise<Balance | null> {
 }
 
 export async function balances() {
-  const [codex, claude, gemini] = await Promise.all([
-    balance("codex"),
+  const codex = await balance("codex");
+  const [claude, gemini, grok] = await Promise.all([
     balance("claude"),
     balance("gemini"),
+    balance("grok"),
   ]);
-  return { codex, claude, gemini };
+  return { codex, claude, gemini, grok };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
   console.log(await balances());
