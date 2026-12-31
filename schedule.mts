@@ -159,11 +159,11 @@ export async function overnight(
   const stamp = digest(batch);
   if (
     ids[0] !== id ||
-    ids.length > 6 ||
+    ids.length > 10 ||
     new Set(ids).size !== ids.length ||
     ids.some((key) => !/^[a-z0-9][a-z0-9-]{0,62}$/.test(key))
   )
-    throw Error("Choose one to six distinct job IDs.");
+    throw Error("Choose one to ten distinct job IDs.");
   if (command === "fire" && args[0] !== stamp) throw Error("Schedule changed.");
   const jobs = ids.map((key) => {
     const folder = join(root, key),

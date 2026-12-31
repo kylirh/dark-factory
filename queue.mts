@@ -136,18 +136,28 @@ export function approve(brief: string, args: string[]): Approval {
   };
 }
 
-export function next(root: string): string | undefined {
-  if (!existsSync(root)) return;
+export function pending(root: string) {
+  if (!existsSync(root)) return [];
   return readdirSync(root)
     .flatMap((id) => {
       const file = join(root, id, "job.json");
       if (!existsSync(file)) return [];
       const job = JSON.parse(readFileSync(file, "utf8"));
       return job.status === "queued"
-        ? [{ id, queued: job.approval.queued }]
+        ? [
+            {
+              id,
+              queued: job.approval.queued,
+              approval: job.approval as Approval,
+            },
+          ]
         : [];
     })
-    .sort((a, b) => a.queued - b.queued)[0]?.id;
+    .sort((a, b) => a.queued - b.queued);
+}
+
+export function next(root: string): string | undefined {
+  return pending(root)[0]?.id;
 }
 
 export async function executeJob(

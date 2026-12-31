@@ -31,6 +31,12 @@ Discovery reads the Codex CLI's local visible model cache, Claude's standard ali
 
 The local score combines task fit, checks passed, available headroom, estimated tokens and elapsed time. The last 20 comparable runs per model inform the ranking. Tokens and timing start influencing estimates after three observations. Applying a verified patch counts as an additional positive signal. `runs/history.jsonl` holds local outcomes, and each job's `routing.json` preserves the decision. Provider token accounting differs. Use these estimates for selection, not billing.
 
+### Preview the whole queue
+
+Run `./factory.mts plan` to project assignments in queue order from a single snapshot of subscription balances. It does not start jobs, reserve capacity or change approvals. Each projected pick counts toward the next one. In contrast, `explain ID` evaluates a single job as if it ran next.
+
+Balanced automatic routing favors the provider with the fewest builder jobs in the last 24 hours among models in the winning tier within 12.5 score points of the leader. The higher score breaks ties. Only real builder attempts affect later runs. A provider with several models still has one workload count. Manual pins, quality and economy strategies retain their own ranking. Eligibility checks always apply. Actual choices can change as usage and outcomes arrive.
+
 ## First job
 
 Run from the factory directory. This example uses a sibling checkout. Replace the scope with a real outstanding task.
@@ -62,7 +68,7 @@ An empty queue exits without calling a provider. Each manual invocation handles 
 
 ## One overnight batch on macOS
 
-Choose one to six fresh, independently approved jobs with exact files. Each gets one builder, with no reviewer, correction or automatic retry. Use `--builder gemini` for Antigravity, `--builder claude` for Claude Code, `--builder grok` for Grok Build or `--builder codex` for Codex. The first job ID identifies the whole batch. The others run in the listed order, even if other jobs are queued.
+Choose one to ten fresh, independently approved jobs with exact files. Each gets one builder, with no reviewer, correction or automatic retry. Use `--builder gemini` for Antigravity, `--builder claude` for Claude Code, `--builder grok` for Grok Build or `--builder codex` for Codex. The first job ID identifies the whole batch. The others run in the listed order, even if other jobs are queued.
 
 ```sh
 # Replace the IDs with your queued jobs. Choose a time 1 minute to 24 hours ahead.
@@ -75,7 +81,7 @@ cat runs/first/morning.md
 
 The factory records CLI search paths at scheduling and checks CLI options and logins for each job at execution. A local LaunchAgent checks the time at login and at the scheduled minute. Keep the Mac signed in, awake, and the factory idle. A late start is allowed for eight hours. A busy lock prevents execution. Check the log and cancel any pending schedule before reapproving it.
 
-All six slots share one budget. The batch stops on failure, unknown usage, or 50,000 reported tokens by default. For one batch, place `--tokens=N` immediately before `--run-included` when scheduling (1–125,000). This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Jobs left unstarted by a batch stop return to prepared. Quota skips are marked skipped. The morning report links each attempted job to its checks and patch summary. For model selection details, inspect `runs/<id>/routing.json`. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
+All ten slots share one budget. The batch stops on failure, unknown usage, or 50,000 reported tokens by default. For one batch, place `--tokens=N` immediately before `--run-included` when scheduling (1–125,000). This is a soft threshold between sessions. Providers account for cached inputs differently. It cannot enforce subscription limits. Jobs left unstarted by a batch stop return to prepared. Quota skips are marked skipped. The morning report links each attempted job to its checks and patch summary. For model selection details, inspect `runs/<id>/routing.json`. For historical usage, inspect `runs/*/usage.log`. No server or database is needed.
 
 ## Cost, scope and review controls
 
@@ -107,7 +113,8 @@ Run `node quota.mts` to read current five-hour and weekly percentages without a 
 
 - Codex reads the ChatGPT account's Codex limits through its app server. The factory requires confirmation that no credits are available.
 - Claude Code uses its interactive `/usage` display through macOS Expect in the already trusted sibling Dark War directory. The reader requests a full redraw after loading and requires explicit confirmation that usage credits are off. A trust prompt, UI change or unavailable display can cause a skip.
-- Grok reports a [weekly limit](https://forum.cursor.com/t/enable-grok-usage-json-for-plan-usage-limits-outside-the-interactive-tui/181335) only. Its five-hour value is null. A missing or stale reset, incomplete usage response, or failure to confirm disabled pay-as-you-go blocks the call. The factory cannot check your trial renewal date.
+- Grok reports a [weekly limit](https://forum.cursor.com/t/enable-grok-usage-json-for-plan-usage-limits-outside-the-interactive-tui/181335) only. Its five-hour value is null. The default requires disabled pay-as-you-go. A missing or stale reset or incomplete usage response blocks a call. The factory cannot check your trial renewal date.
+- Optional Grok Premium exception for accounts reporting unlimited pay-as-you-go: create a local `runs/.grok-included` containing only `Premium`. Remove it to restore the default. This permits first-party Grok calls only when the CLI reports zero cents spent and more than 45% weekly remaining. Keep automatic top-ups off. This setting does not change account billing. A running call can exceed the reserve and incur charges.
 - Antigravity reads the Gemini Models group from `agy usage --json`. Factory sessions set `useG1Credits` to false. The full builder or review prompt is passed as one `-p` argument. Local process listings may expose that argument, so keep secrets out of briefs and review evidence.
 
 No automatic purchases, account changes or fallback providers. These are start checks. An active session or simultaneous personal use can cross a reserve. Keep account-level automatic reload disabled separately.

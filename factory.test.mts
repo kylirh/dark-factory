@@ -329,7 +329,16 @@ if [ "$1" = --help ];then echo "--model --settings --mode --sandbox --disable-sl
     "tamper",
   ]) {
     const ids = [id, id + "-b", id + "-c"];
-    if (id === "night") ids.push(id + "-d", id + "-e", id + "-f");
+    if (id === "night")
+      ids.push(
+        id + "-d",
+        id + "-e",
+        id + "-f",
+        id + "-g",
+        id + "-h",
+        id + "-i",
+        id + "-j",
+      );
     mock(
       "codex",
       `if [ "$1" = login ];then echo "Logged in using ChatGPT";exit;fi
@@ -357,9 +366,9 @@ if [ "$1" = --help ];then echo "--model --settings --mode --sandbox --disable-sl
     assert.notEqual(cli("schedule", id, time).status, 0);
     if (id === "night")
       assert.match(
-        cli("schedule", id, time, ...ids.slice(1), "seventh", "--run-included")
+        cli("schedule", id, time, ...ids.slice(1), "eleventh", "--run-included")
           .stderr,
-        /one to six/,
+        /one to ten/,
       );
     if (id === "extended")
       assert.notEqual(
@@ -387,7 +396,7 @@ if [ "$1" = --help ];then echo "--model --settings --mode --sandbox --disable-sl
     );
     assert.notEqual(fire(id, 2).status, 0);
     const report = readFileSync(job(id, "morning.md"), "utf8");
-    if (id === "night") assert.match(report, /Known tokens 252/);
+    if (id === "night") assert.match(report, /Known tokens 420/);
     if (id === "reserve") {
       assert.match(report, /Weekly reserve/);
       assert.match(report, /Known tokens 84/);
@@ -779,7 +788,7 @@ test("Grok weekly usage requires current limits and disabled paid usage", () => 
     assert.throws(() => usage(invalid));
 });
 
-import { rank, type Health } from "./routing.mts";
+import { project, rank, type Health } from "./routing.mts";
 import { approve } from "./queue.mts";
 test("default discovery honors reserves, manual pins, review independence and strategy", () => {
   const health: Health[] = [
@@ -858,4 +867,65 @@ test("comparable check outcomes influence rank without allowing held providers",
   assert.equal(rank(a, h, failures).selected.provider, "gemini");
   h[1].hold = "unavailable";
   assert.equal(rank(a, h, failures).selected.provider, "claude");
+});
+
+test("local Grok opt-in requires current Premium, zero spending and extra headroom", () => {
+  const sample = {
+    status: "ok",
+    period: "weekly",
+    plan: "Premium",
+    usedPercent: 10,
+    resetsAt: new Date(Date.now() + 86400000).toISOString(),
+    partialFailure: null,
+    payAsYouGo: { mode: "unlimited", usedCents: 0 },
+  };
+  const check = (delta: object) =>
+    reason(parseBalance("grok", JSON.stringify({ ...sample, ...delta }), true));
+  assert.equal(check({}), undefined);
+  assert.match(check({ usedPercent: 55 })!, /reserve/);
+  for (const payAsYouGo of [
+    { mode: "unlimited" },
+    { mode: "unlimited", usedCents: 1 },
+    { mode: "unknown" },
+    null,
+  ])
+    assert.ok(check({ payAsYouGo }));
+  assert.ok(check({ plan: "Free" }));
+  assert.throws(() => check({ partialFailure: "missing" }));
+});
+
+test("balanced projection spreads comparable work, preserving pins, fit and holds", () => {
+  const providers = ["claude", "codex", "gemini", "grok"] as const;
+  const health: Health[] = providers.map((provider, i) => ({
+    provider,
+    remaining: { weekly: 100 - i * 5, fiveHour: 100 },
+    models: [{ model: provider, provider, tier: 1 }],
+  }));
+  const a = approve("Feature", ["a.ts"]);
+  const plan = project(Array(10).fill(a), health);
+  assert.deepEqual(
+    plan.map((d) => d.selected.provider),
+    [...providers, ...providers, "claude", "codex"],
+  );
+  const used = { claude: 7 };
+  assert.equal(rank(a, health, [], used).selected.provider, "codex");
+  assert.equal(
+    rank({ ...a, builder: "claude" }, health, [], used).selected.provider,
+    "claude",
+  );
+  assert.equal(
+    rank({ ...a, model: "claude" }, health, [], used).selected.provider,
+    "claude",
+  );
+  assert.equal(
+    rank({ ...a, strategy: "quality" }, health, [], used).selected.provider,
+    "claude",
+  );
+  health[1].hold = "blocked";
+  health[2].remaining!.weekly = 31;
+  health[3].models[0].tier = 0;
+  assert.equal(rank(a, health, [], used).selected.provider, "claude");
+  health[0].remaining = null;
+  health[2].remaining = null;
+  assert.equal(rank(a, health).selected, undefined);
 });

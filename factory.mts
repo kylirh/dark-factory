@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Local jobs for trusted repositories. No daemon, push, merge, or unapproved model calls. */
-import { issue, approve, next, executeJob } from "./queue.mts";
-import { discover, route, record } from "./routing.mts";
+import { issue, approve, pending, next, executeJob } from "./queue.mts";
+import { discover, preview, route, record } from "./routing.mts";
 import { overnight } from "./schedule.mts";
 import { agent } from "./agents.mts";
 import { captureScreenshot } from "./screenshot.mts";
@@ -22,7 +22,7 @@ import { resolve, join } from "node:path";
 const root = join(import.meta.dirname, "runs");
 const [command, operand, ...args] = process.argv.slice(2);
 const usage =
-  "factory doctor | explain ID | issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder auto|codex|claude|gemini|grok] [--model ID] [--strategy economy|balanced|quality] [--reviewer codex|claude|gemini|grok] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ...] [--tokens=N] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini|grok [--run-included]";
+  "factory doctor | plan | explain ID | issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder auto|codex|claude|gemini|grok] [--model ID] [--strategy economy|balanced|quality] [--reviewer codex|claude|gemini|grok] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ...] [--tokens=N] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini|grok [--run-included]";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -55,6 +55,31 @@ async function main(): Promise<void> {
   }
   if (command === "doctor") {
     console.log(JSON.stringify(await discover(import.meta.dirname), null, 2));
+    return;
+  }
+  if (command === "plan") {
+    const jobs = pending(root);
+    if (!jobs.length) {
+      console.log("Queue empty.");
+      return;
+    }
+    const decisions = await preview(
+      root,
+      jobs.map((j) => j.approval),
+    );
+    console.table(
+      jobs.map(({ id }, i) => {
+        const { selected, rationale } = decisions[i];
+        return {
+          id,
+          provider: selected?.provider,
+          model: selected?.model,
+          score: selected?.score,
+          priorJobs: selected?.recentJobs,
+          rationale,
+        };
+      }),
+    );
     return;
   }
   if (command === "status") {

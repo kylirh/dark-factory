@@ -22,6 +22,7 @@ type Sample = Model & {
   ms: number;
   id: string;
   applied?: boolean;
+  at?: number;
 };
 const names = ["low", "medium", "high"];
 
@@ -99,11 +100,26 @@ export function classify(a: Approval) {
   )
     return "complex";
   if (a.paths.every((p) => /\.md$/.test(p))) return "docs";
-  if (a.paths.every((p) => /\.test\.[tj]s$/.test(p))) return "tests";
+  if (a.paths.every((p) => /\.test\.[cm]?[tj]s$/.test(p))) return "tests";
   return a.paths.length > 4 || paths.includes("*") ? "complex" : "standard";
 }
 
-export function rank(a: Approval, health: Health[], samples: Sample[] = []) {
+type Load = Partial<Record<Provider, number>>;
+function recent(samples: Sample[]): Load {
+  const load: Load = {};
+  const since = Date.now() - 86400000;
+  for (const s of samples)
+    if (!s.applied && s.provider && (s.at ?? 0) >= since)
+      load[s.provider] = (load[s.provider] ?? 0) + 1;
+  return load;
+}
+
+export function rank(
+  a: Approval,
+  health: Health[],
+  samples: Sample[] = [],
+  load = recent(samples),
+) {
   const task = classify(a),
     strategy = a.strategy ?? "balanced";
   const floor = task === "complex" ? 2 : task === "standard" ? 1 : 0;
@@ -175,14 +191,28 @@ export function rank(a: Approval, health: Health[], samples: Sample[] = []) {
             accepted,
             averageTokens: cost,
             capacity: +capacity.toFixed(2),
+            recentJobs: load[m.provider] ?? 0,
           };
         });
     })
     .sort((x, y) => y.score - x.score);
+  // Compare providers only within the winning capability tier and score band.
+  const best = choices[0];
+  const spread = a.builder === "auto" && !a.model && strategy === "balanced";
+  const selected = spread
+    ? choices
+        .filter((c) => c.tier === best.tier && best.score - c.score <= 12.5)
+        .sort((x, y) => x.recentJobs - y.recentJobs || y.score - x.score)[0]
+    : best;
   return {
     task,
     strategy,
-    selected: choices[0],
+    selected,
+    rationale: !selected
+      ? "No eligible model"
+      : selected !== best
+        ? "Lower recent workload among comparable models"
+        : "Highest eligible score",
     choices,
     excluded: health
       .filter((h) => h.hold)
@@ -190,14 +220,40 @@ export function rank(a: Approval, health: Health[], samples: Sample[] = []) {
   };
 }
 
-export async function route(dir: string, a: Approval) {
-  const file = join(dir, "../history.jsonl");
-  const history: Sample[] = existsSync(file)
+function historyFor(root: string): Sample[] {
+  const file = join(root, "history.jsonl");
+  return existsSync(file)
     ? readFileSync(file, "utf8")
         .split("\n")
         .filter(Boolean)
         .map((line) => JSON.parse(line))
     : [];
+}
+
+export function project(
+  approvals: Approval[],
+  health: Health[],
+  history: Sample[] = [],
+) {
+  const load = recent(history);
+  return approvals.map((a) => {
+    const result = rank(a, health, history, load);
+    const picked = result.selected;
+    if (picked) load[picked.provider] = (load[picked.provider] ?? 0) + 1;
+    return result;
+  });
+}
+
+export async function preview(root: string, approvals: Approval[]) {
+  return project(
+    approvals,
+    await discover(import.meta.dirname),
+    historyFor(root),
+  );
+}
+
+export async function route(dir: string, a: Approval) {
+  const history = historyFor(join(dir, ".."));
   const roles = PROVIDERS.filter(
     (p) => (a.builder === "auto" || a.builder === p) && p !== a.reviewer,
   );

@@ -50,14 +50,15 @@ export function briefing(root: string, ack?: string): string {
     through = Math.max(through, ...calls.map((c) => c.start));
     const report = read("report.md");
     const batch = job.batch ? join(root, job.batch, "morning.md") : undefined;
+    const routing = read("routing.json");
+    const decision = routing ? JSON.parse(routing) : undefined;
     jobs.push({
       id,
       issue: job.issue,
       status: job.status,
       goal: job.goal.slice(0, 180),
-      routing: read("routing.json")
-        ? JSON.parse(read("routing.json")).selected
-        : undefined,
+      routing: decision?.selected,
+      rationale: decision?.rationale,
       usage,
       files: report.match(/^Files (.*)$/m)?.[1],
       result: report.split("\n")[0],

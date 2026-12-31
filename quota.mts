@@ -1,4 +1,5 @@
 /** Read subscription limits without submitting prompts. Never store CLI output. */
+import { readFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
@@ -19,7 +20,11 @@ function percent(n: unknown): number {
   return n;
 }
 
-export function parseBalance(role: Provider, raw: string): Balance {
+export function parseBalance(
+  role: Provider,
+  raw: string,
+  allowGrokPremium = false,
+): Balance {
   if (role === "claude") {
     const text = stripVTControlCharacters(raw).replace(/\s/g, "").toLowerCase();
     const used = (label: string) => {
@@ -61,7 +66,17 @@ export function parseBalance(role: Provider, raw: string): Balance {
       fiveHour: null,
       weekly: 100 - percent(data.usedPercent),
     };
-    if (data.payAsYouGo?.mode !== "disabled")
+    const billing = data.payAsYouGo;
+    // A local exception for included first-party usage only. Unlimited is not a spending cap.
+    if (
+      allowGrokPremium &&
+      data.plan === "Premium" &&
+      billing?.mode === "unlimited" &&
+      billing.usedCents === 0
+    ) {
+      if (result.weekly <= 45)
+        result.hold = "Grok 45% weekly safety reserve reached";
+    } else if (billing?.mode !== "disabled")
       result.hold = "Grok pay-as-you-go not confirmed disabled";
     return result;
   }
@@ -206,7 +221,19 @@ export async function balance(role: Provider): Promise<Balance | null> {
             timeout: 15000,
           });
     if (cli.status !== 0) return null;
-    return parseBalance(role, cli.stdout);
+    let allowGrok = false;
+    if (role === "grok") {
+      try {
+        allowGrok =
+          readFileSync(
+            join(import.meta.dirname, "runs", ".grok-included"),
+            "utf8",
+          ).trim() === "Premium";
+      } catch {
+        /* No local override. */
+      }
+    }
+    return parseBalance(role, cli.stdout, allowGrok);
   } catch {
     return null;
   }
