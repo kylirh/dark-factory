@@ -948,6 +948,18 @@ test("runtime routing exclusions block providers even for manual pins", () => {
       models: [{ model: "gemini-test-medium", provider: "gemini", tier: 1 }],
     },
   ];
+  const filesOnly = rank(
+    approve("Feature. Do not run commands.\nBase abc", ["a.ts"]),
+    health,
+  );
+  assert.ok(filesOnly.selected);
+  assert.ok(filesOnly.choices.every((c) => c.provider !== "codex"));
+  assert.match(filesOnly.excluded.join(" "), /Brief prohibits commands/);
+  assert.ok(
+    rank(approve("Do not run tests.", ["a.ts"]), health).choices.some(
+      (c) => c.provider === "codex",
+    ),
+  );
   const restrictions = { exclude: { codex: "Excluded for this batch" } };
   const autoDecision = rank(
     approve("Feature", ["a.ts"]),

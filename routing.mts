@@ -117,6 +117,14 @@ function recent(samples: Sample[]): Load {
   return load;
 }
 
+function blockedProviders(a: Approval, restrictions?: RouteRestrictions) {
+  const blocked = { ...restrictions?.exclude };
+  // Codex reads this checkout with shell commands.
+  if (/\bdo not run (?:any |shell )?commands\b/i.test(a.brief))
+    blocked.codex ??= "Brief prohibits commands needed for local file access";
+  return blocked;
+}
+
 export function rank(
   a: Approval,
   health: Health[],
@@ -124,7 +132,7 @@ export function rank(
   load = recent(samples),
   restrictions?: RouteRestrictions,
 ) {
-  const blocked = restrictions?.exclude ?? {};
+  const blocked = blockedProviders(a, restrictions);
   const task = classify(a),
     strategy = a.strategy ?? "balanced";
   const floor = task === "complex" ? 2 : task === "standard" ? 1 : 0;
@@ -275,7 +283,7 @@ export async function route(
   restrictions?: RouteRestrictions,
 ) {
   const history = historyFor(join(dir, ".."));
-  const blocked = restrictions?.exclude ?? {};
+  const blocked = blockedProviders(a, restrictions);
   const roles = PROVIDERS.filter(
     (p) =>
       !blocked[p] &&
