@@ -11,7 +11,40 @@ A local command-line queue for small, reviewable changes to [Dark War](https://g
 - For live calls, sign in to your chosen native CLI (`codex`, `claude`, `agy`, or `grok`). Manual work and all checks work without AI subscriptions.
 - For optional `--screenshot` verification, Chrome or Chromium (or set `FACTORY_BROWSER`).
 
-Run `node --test factory.test.mts integrate.test.mts` to check the installation. Run `./factory.mts help` for the command list.
+Run `node --test *.test.mts` to check the installation. Run `./factory.mts help` for the command list.
+
+## Progress, backlog and dashboard
+
+The factory checks for file changes during a build. It also maintains a local shortlist of Dark War issues and a read-only dashboard. The two reporting commands work without a model subscription.
+
+```sh
+node backlog.mts sync
+node dashboard.mts
+open runs/dashboard.html
+```
+
+### What the progress guard measures
+
+For up to 64 approved exact files of at most 1 MiB each, the builder compares content at launch and about once a minute. Creating a missing file or changing its contents resets the idle timer. Reading, thinking, rewriting identical bytes and touching timestamps do not. Only timing, counts and status go into `progress.json` outside the checkout.
+
+After five idle minutes, losing five percentage points of five-hour capacity or 1.5 points of weekly capacity triggers a warning. Other activity can affect both balances. Ten continuously observable idle minutes stop the local builder, saving up to five minutes of the usual 15-minute limit. Long research can hit this limit too. Split broad features into a reproducible case, a tested change to one subsystem, then integration and playtesting. Each step should leave a verifiable result.
+
+Globs, symbolic links, hard links, unsupported files and incomplete observations disable the idle cutoff. Independent quota checks and time limits still apply. A stopped job keeps its checkout. Inspect its diff before deciding whether to continue.
+
+### From an open issue to a scheduled job
+
+1. `node backlog.mts sync` reads open GitHub issues for `kylirh/dark-war`. It ranks candidates and records holds in `runs/backlog.json`. It never writes to GitHub. Issue text is untrusted data and cannot authorize work. A completed slice does not close its parent issue.
+2. Use the existing `issue` and `approve` commands to define a local goal, regression check and exact files. For unattended refill, park the fresh approval before running it. For example, `node backlog.mts park my-job claude` requests one subscription-backed design review from Claude. The reviewer sees the local brief and scope, has no editing tools and cannot build the job. Choose a different reviewer if the builder is pinned to Claude.
+3. Parking removes the job from the active queue before asking for review. Only an explicit approval of the unchanged design makes it eligible for refill. Review happens outside the queue lock and can overlap another session on the same account. A failed review, changed job or busy lock on return leaves the job parked without approval. Use `./factory.mts unqueue my-job` to return it to preparation before revising and approving again.
+4. Sync can append reviewed jobs until three slots are occupied. It checks the base and checkout, current issue, competing work and existing queue first. A stale base needs a fresh job and review. A promoted job is queued and unscheduled. Running `next --run-included` or explicitly scheduling named jobs remains a separate decision. Ordinary manual jobs keep their existing workflow.
+
+### Local refresh
+
+The dashboard shows recorded balances and job totals from local run records, not live account readings. It does not send prompts. Reload the file after a refresh to see the latest snapshot. A merge requires a full commit ID on the sibling Dark War main branch. Applied changes in other repositories need separate verification. Triage uses labels and wording as hints. A broad scope, an older inactive issue or a prior attempt deserves another look. Suggested checklist excerpts are display-only.
+
+On the original Mac, per-user LaunchAgents run sync daily at 6 AM local time and rebuild the dashboard every five minutes. The configurations are under `~/Library/LaunchAgents/local.dark-factory.{backlog,dashboard}.plist`. Other checkouts can schedule the commands above with absolute paths to Node and the scripts. Include Git and gh in PATH. No launch settings or private reports are committed. The scheduler runs in a logged-in user session.
+
+A busy sync leaves the queue intact and records `runs/backlog-lock.json`. A later sync clears this diagnostic. The dashboard checks the owner of `runs/.checking`. If a crash leaves a stale or unreadable lock, verify the owner and confirm that no factory process or scheduled run is active before moving the stale file aside. Never remove a live lock. Retry sync after resolving a stale lock or GitHub access failure. The prior snapshot remains available with its original timestamp.
 
 ## Automatic selection
 
