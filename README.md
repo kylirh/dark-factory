@@ -46,17 +46,44 @@ The refiner refreshes the shortlist and looks for one small, testable slice of a
 
 A proposal specifies the goal, implementation, acceptance criteria, regression case, exclusions and up to four exact existing TypeScript files, including a colocated test. Only eligible files in `src/client/systems/` and `src/engine/` can be proposed. The reviewer must approve the exact proposal fingerprint. A refusal, malformed response, changed issue, moved base, dirty checkout, conflicting job or full queue prevents publication.
 
-An approved job enters the local queue **unscheduled**. The queue has three active slots for automatic refill. The reviewer cannot build that job. The planner can. Execution still requires a separate `--run-included` decision. Before a build, the factory checks the approval, base and live issue revision again. Title, body, owner, open state or label changes invalidate the revision. Comments are excluded.
+An approved refinement enters the local queue without a calendar assignment. The queue has three active slots for automatic refill. The reviewer cannot build that job. The planner can. A separately enabled overnight runner can pick up these refinements. Before a build, the factory checks the approval, base and live issue revision again. Title, body, owner, open state or label changes invalidate the revision. Comments are excluded.
 
 Inspect `runs/refinement.json` for the latest decision and `runs/refinements/YYYY-MM-DD/` for its private evidence, proposal, review and usage. The dashboard displays the outcome. Once reserved, the date and issue revision are spent even if a call fails. No automatic retries occur. Only after confirming a prior-day crash left an unfinished reservation can an operator run `node refine.mts release YYYY-MM-DD "reason"`. This records the reason and releases that unfinished reservation without starting work.
 
-To pause only the daily model calls on this Mac, run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.dark-factory.refine.plist`. Use `bootstrap` in place of `bootout` to resume. The separate backlog and dashboard schedules use no model calls.
+To pause only the daily refinement calls on this Mac, run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.dark-factory.refine.plist`. Use `bootstrap` in place of `bootout` to resume. The separate backlog and dashboard schedules use no model calls.
+
+### Overnight execution and recovery
+
+[Phase 9](https://github.com/kylirh/dark-factory/issues/1) adds a separate, opt-in runner. On the original Mac, the user LaunchAgent invokes it at 10 PM, 1 AM and 4 AM local time. Each window admits one job in the first 15 minutes. Waking the Mac later skips that window. The same local hour cannot run twice. Other checkouts have no schedule unless you install one.
+
+```sh
+node auto.mts                 # Preview eligibility without a model call
+node auto.mts --pause         # Stop future automatic launches and handoffs
+node auto.mts --resume        # Allow future windows
+node auto.mts --run-included  # Live only inside a window, includes low-risk integration
+```
+
+Pause leaves an active builder running and does not disable refinement or explicit batches. The runner considers only independently reviewed, unpinned refinements with the original audit, issue revision, exact safe files and matching clean Dark War main. A manual queue entry never opts in. The design reviewer cannot implement or repair the job. The shared lock is never stolen.
+
+The runner journals each attempt before launch. It archives scoped binary patches and runs the usual formatting, type, test and build checks. Only an isolated type or test failure with known healthy usage and an unchanged patch can trigger one handoff to a different eligible provider within the same window. Failed or interrupted calls keep their work for inspection. A later window can preserve an abandoned checkout after a stale lock is resolved. It never replays that call. Look in the job directory for `auto.json`, `report.md`, check logs, patches and any proposed smaller milestones.
+
+Only the existing low-risk allowlist can reach a push. The runner checks the exact commit, parent and verified tree against origin/main, including after an interrupted push. It moves only matching completed clones without extra refs to `runs/.recycle/`. This is recoverable storage, so it still consumes disk space. All other work stays in place.
+
+### Subscription-aware routing
+
+[Phase 10](https://github.com/kylirh/dark-factory/issues/2) records call duration, reported tokens, before and after balances and estimated changes in `outcomes.jsonl`. Check `routing.json` for scores and exclusions or `route-0.json` and `route-1.json` for individual overnight decisions. The router uses up to 20 comparable attempts per task class, provider and model. It separates passing checks from confirmed delivery and credits only the last attempt for a delivered job with a full commit ID.
+
+After three usable readings, ranking considers the median of the larger of weekly percentage points and five-hour points divided by three, matching the relative 5-point and 15-point stop thresholds. This is a comparison score. Personal usage can affect it. Overlap, spikes and unavailable measurements do not count as free work. A reset invalidates the affected measurement. A known upcoming reset can add at most four ranking points. From 8 AM until 8 PM local time low headroom reduces ranking and unattended routing requires at least 30% five-hour capacity. Pins and hard limits still apply.
+
+The new automatic runner requires disabled Grok pay-as-you-go even when a manual Premium exception exists. Other workflows retain their current billing checks. No billing settings change.
+
+See the [remaining roadmap](https://github.com/kylirh/dark-factory/issues) for gameplay checks, planning, dashboard controls, multiple projects and weekly evaluation.
 
 ### Local refresh
 
 The dashboard shows recorded balances and job totals from local run records, not live account readings. It does not send prompts. Reload the file after a refresh to see the latest snapshot. A merge requires a full commit ID on the sibling Dark War main branch. Applied changes in other repositories need separate verification. Triage uses labels and wording as hints. A broad scope, an older inactive issue or a prior attempt deserves another look. Suggested checklist excerpts are display-only.
 
-On the original Mac, per-user LaunchAgents run sync daily at 6 AM local time and rebuild the dashboard every five minutes. The configurations are under `~/Library/LaunchAgents/local.dark-factory.{backlog,refine,dashboard}.plist`. Other checkouts can schedule the commands above with absolute paths to Node and the scripts. Include Git and gh in PATH. No launch settings or private reports are committed. The scheduler runs in a logged-in user session.
+On the original Mac, per-user LaunchAgents run sync daily at 6 AM local time and rebuild the dashboard every five minutes. The configurations are under `~/Library/LaunchAgents/local.dark-factory.{backlog,refine,auto,dashboard}.plist`. Other checkouts can schedule the commands above with absolute paths to Node and the scripts. Include Git and gh in PATH. No launch settings or private reports are committed. The scheduler runs in a logged-in user session.
 
 A busy sync leaves the queue intact and records `runs/backlog-lock.json`. A later sync clears this diagnostic. The dashboard checks the owner of `runs/.checking`. If a crash leaves a stale or unreadable lock, verify the owner and confirm that no factory process or scheduled run is active before moving the stale file aside. Never remove a live lock. Retry sync after resolving a stale lock or GitHub access failure. The prior snapshot remains available with its original timestamp.
 
@@ -64,7 +91,7 @@ A busy sync leaves the queue intact and records `runs/backlog-lock.json`. A late
 
 Sign in or out with the provider's own CLI. No factory configuration file is required. Use `./factory.mts doctor` for a local readiness report. Use `./factory.mts explain ID` after approval to preview the ranking without spending model tokens. These commands read account information and can take a few seconds.
 
-The default approval permits **any eligible supported provider** to receive the task and access its isolated clone. Pin a provider if the project has sharing restrictions. At execution the factory checks login, available models, remaining allowance and billing holds. It excludes the designated reviewer. A manual provider or model pin never falls back. With no eligible match, the job is skipped. A change in quota immediately before launch also skips the job. There is no retry after a provider call unless you explicitly approved a correction.
+The default approval permits **any eligible supported provider** to receive the task and access its isolated clone. Pin a provider if the project has sharing restrictions. At execution the factory checks login, available models, remaining allowance and billing holds. It excludes the designated reviewer. A manual provider or model pin never falls back. With no eligible match, the job is skipped. A change in quota immediately before launch also skips the job. Manual jobs retry only when you explicitly approve a correction. The overnight runner has its own single handoff rule.
 
 | Approval option | Effect |
 | --- | --- |

@@ -4,7 +4,13 @@ import { existsSync, readFileSync, appendFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PROVIDERS, preflight, cleanEnv, type Provider } from "./agents.mts";
-import { balance, reason, type Balance } from "./quota.mts";
+import {
+  balance,
+  reason,
+  unattendedHold,
+  type Balance,
+  type QuotaCost,
+} from "./quota.mts";
 import type { Approval } from "./queue.mts";
 
 export type Strategy = "balanced" | "quality" | "economy";
@@ -17,17 +23,24 @@ export type Health = {
 };
 export interface RouteRestrictions {
   exclude?: Partial<Record<Provider, string>>;
+  unattended?: boolean;
 }
-type Sample = Model & {
+export type Sample = Model & {
   task: string;
   ok: boolean;
   tokens?: number;
   ms: number;
   id: string;
-  applied?: boolean;
+  applied?: false;
+  commit?: string;
   at?: number;
+  quotaCost?: QuotaCost;
 };
+export type HistorySample =
+  | Sample
+  | { id: string; applied: true; commit?: string; at?: number };
 const names = ["low", "medium", "high"];
+const HEX40 = /^[0-9a-f]{40}$/;
 
 function catalog(role: Provider): Model[] {
   const models: Model[] = [];
@@ -76,6 +89,7 @@ function catalog(role: Provider): Model[] {
 export async function discover(
   dir: string,
   roles: readonly Provider[] = PROVIDERS,
+  strictBilling = false,
 ): Promise<Health[]> {
   const results: Health[] = [];
   for (const provider of roles) {
@@ -84,7 +98,7 @@ export async function discover(
       h.models = catalog(provider);
       if (!h.models.length) throw Error("No supported models found");
       preflight(dir, provider, h.models[0].model);
-      h.remaining = await balance(provider);
+      h.remaining = await balance(provider, strictBilling);
       h.hold = reason(h.remaining);
     } catch (e) {
       h.hold = e instanceof SyntaxError ? "Model list unavailable" : String(e);
@@ -108,13 +122,91 @@ export function classify(a: Approval) {
 }
 
 type Load = Partial<Record<Provider, number>>;
-function recent(samples: Sample[]): Load {
+function recent(samples: HistorySample[], now = Date.now()): Load {
   const load: Load = {};
-  const since = Date.now() - 86400000;
+  const since = now - 86400000;
   for (const s of samples)
     if (!s.applied && s.provider && (s.at ?? 0) >= since)
       load[s.provider] = (load[s.provider] ?? 0) + 1;
   return load;
+}
+
+function trustworthyCost(q?: QuotaCost): number | undefined {
+  if (!q || q.excluded) return undefined;
+  if (
+    q.weekly !== undefined &&
+    (!Number.isFinite(q.weekly) || q.weekly < 0 || q.weekly >= 5)
+  )
+    return undefined;
+  if (
+    q.fiveHour !== undefined &&
+    (!Number.isFinite(q.fiveHour) || q.fiveHour < 0 || q.fiveHour >= 15)
+  )
+    return undefined;
+  const w = typeof q.weekly === "number" && q.weekly > 0 ? q.weekly : 0;
+  const f = typeof q.fiveHour === "number" && q.fiveHour > 0 ? q.fiveHour : 0;
+  return w > 0 || f > 0 ? Math.max(w, f / 3) : undefined;
+}
+
+function median(values: number[]): number {
+  const s = [...values].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+function deliveredAttempts(samples: HistorySample[]): Set<Sample> {
+  const verifiedIds = new Set<string>();
+  const latest = new Map<string, Sample>();
+  for (const s of samples) {
+    if (typeof s.id !== "string" || !s.id) continue;
+    if (s.applied === true) {
+      if (typeof s.commit === "string" && HEX40.test(s.commit))
+        verifiedIds.add(s.id);
+      continue;
+    }
+    const prev = latest.get(s.id);
+    if (
+      !prev ||
+      (s.at !== undefined && prev.at !== undefined ? s.at >= prev.at : true)
+    )
+      latest.set(s.id, s);
+  }
+  const delivered = new Set<Sample>();
+  for (const id of verifiedIds) {
+    const hit = latest.get(id);
+    if (hit) delivered.add(hit);
+  }
+  return delivered;
+}
+
+function resetBonusFor(b: Balance, now: number): number {
+  let bonus = 0;
+  const add = (
+    resetAt: number | undefined,
+    winMs: number,
+    headroom: number,
+  ) => {
+    if (resetAt === undefined) return;
+    const rem = resetAt - now;
+    if (rem > 0 && rem <= winMs)
+      bonus = Math.max(
+        bonus,
+        4 * Math.max(0, headroom) * (0.5 + 0.5 * (1 - rem / winMs)),
+      );
+  };
+  if (b.fiveHour !== null)
+    add(b.fiveHourResetAt, 3_600_000, (b.fiveHour - 20) / 80);
+  add(b.weeklyResetAt, 43_200_000, (b.weekly - 30) / 70);
+  return +Math.min(4, bonus).toFixed(2);
+}
+
+function interactivePenaltyFor(b: Balance, now: number): number {
+  const hour = new Date(now).getHours();
+  if (hour < 8 || hour >= 20) return 0;
+  const fiveHourPen =
+    b.fiveHour !== null && b.fiveHour < 45 ? ((45 - b.fiveHour) / 25) * 6 : 0;
+  const weeklyPen = b.weekly < 45 ? ((45 - b.weekly) / 15) * 4 : 0;
+  return +Math.min(8, fiveHourPen + weeklyPen).toFixed(2);
 }
 
 function blockedProviders(a: Approval, restrictions?: RouteRestrictions) {
@@ -129,11 +221,16 @@ function blockedProviders(a: Approval, restrictions?: RouteRestrictions) {
 export function rank(
   a: Approval,
   health: Health[],
-  samples: Sample[] = [],
-  load = recent(samples),
+  samples: HistorySample[] = [],
+  load?: Load,
   restrictions?: RouteRestrictions,
+  now = Date.now(),
 ) {
+  const recentLoad = load ?? recent(samples, now);
   const blocked = blockedProviders(a, restrictions);
+  const checkHold = (b: Balance | null) =>
+    restrictions?.unattended ? unattendedHold(b, now) : reason(b);
+  const delivered = deliveredAttempts(samples);
   const task = classify(a),
     strategy = a.strategy ?? "balanced";
   const floor = task === "complex" ? 2 : task === "standard" ? 1 : 0;
@@ -146,11 +243,10 @@ export function rank(
   const choices = health
     .flatMap((h) => {
       const b = h.remaining;
-      const hold = blocked[h.provider] ?? h.hold;
+      const hold = blocked[h.provider] ?? h.hold ?? checkHold(b);
       if (
         !b ||
         hold ||
-        reason(b) ||
         h.provider === a.reviewer ||
         (a.builder !== "auto" && a.builder !== h.provider)
       )
@@ -159,16 +255,18 @@ export function rank(
         (b.weekly - 30) / 70,
         b.fiveHour === null ? 1 : (b.fiveHour - 20) / 80,
       );
+      const resetBonus = resetBonusFor(b, now);
+      const interactivePenalty = interactivePenaltyFor(b, now);
       return h.models
         .filter((m) => (a.model ? m.model === a.model : m.tier >= floor))
         .map((m) => {
           const past = samples
             .filter(
-              (s) =>
+              (s): s is Sample =>
+                !s.applied &&
                 s.provider === m.provider &&
                 s.model === m.model &&
-                s.task === task &&
-                !s.applied,
+                s.task === task,
             )
             .slice(-20);
           const n = past.length;
@@ -179,9 +277,24 @@ export function rank(
               : undefined;
           const fit = 1 - Math.abs(m.tier - target) * 0.45;
           const success = (past.filter((s) => s.ok).length + 3) / (n + 4);
-          const accepted = past.filter((s) =>
-            samples.some((r) => r.applied && r.id === s.id),
-          ).length;
+          const accepted = past.filter((s) => delivered.has(s)).length;
+          const deliveryRate = (accepted + 1) / (n + 4);
+          const quotaCosts = past
+            .map((s) => trustworthyCost(s.quotaCost))
+            .filter((c): c is number => c !== undefined);
+          const medianQuotaCost =
+            quotaCosts.length >= 3 ? median(quotaCosts) : undefined;
+          const deliveryPerPercent =
+            medianQuotaCost !== undefined
+              ? deliveryRate / medianQuotaCost
+              : undefined;
+          const valueWeight =
+            strategy === "economy" ? 20 : strategy === "quality" ? 8 : 16;
+          const valueBonus =
+            deliveryPerPercent !== undefined
+              ? (deliveryPerPercent / (deliveryPerPercent + 0.5) - 0.5) *
+                valueWeight
+              : 0;
           const efficiency =
             cost === undefined ? 1 - m.tier * 0.32 : 1 / (1 + cost / 40000);
           const speed =
@@ -195,7 +308,20 @@ export function rank(
             20 * capacity +
             (strategy === "economy" ? 30 : strategy === "quality" ? 3 : 15) *
               efficiency +
-            5 * speed;
+            5 * speed +
+            valueBonus +
+            resetBonus -
+            interactivePenalty;
+          const notes = [
+            `fit ${fit.toFixed(2)}`,
+            `ok ${(success * 100).toFixed(0)}%`,
+            `cap ${(capacity * 100).toFixed(0)}%`,
+            medianQuotaCost !== undefined
+              ? `cost ${medianQuotaCost}pp (${deliveryPerPercent!.toFixed(2)} del/pp, ${valueBonus >= 0 ? "+" : ""}${valueBonus.toFixed(1)})`
+              : "cost unknown (neutral)",
+            ...(resetBonus > 0 ? [`reset +${resetBonus}`] : []),
+            ...(interactivePenalty > 0 ? [`hours -${interactivePenalty}`] : []),
+          ];
           return {
             ...m,
             task,
@@ -204,9 +330,20 @@ export function rank(
             score: +score.toFixed(2),
             samples: n,
             accepted,
+            deliveryRate: +deliveryRate.toFixed(3),
             averageTokens: cost,
+            quotaSamples: quotaCosts.length,
+            medianQuotaCost,
+            deliveryPerPercent:
+              deliveryPerPercent !== undefined
+                ? +deliveryPerPercent.toFixed(3)
+                : undefined,
+            valueBonus: +valueBonus.toFixed(2),
+            resetBonus,
+            interactivePenalty,
             capacity: +capacity.toFixed(2),
-            recentJobs: load[m.provider] ?? 0,
+            recentJobs: recentLoad[m.provider] ?? 0,
+            explanation: notes.join(", "),
           };
         });
     })
@@ -222,7 +359,7 @@ export function rank(
   const excluded: string[] = [];
   const seen = new Set<Provider>();
   for (const h of health) {
-    const hold = blocked[h.provider] ?? h.hold;
+    const hold = blocked[h.provider] ?? h.hold ?? checkHold(h.remaining);
     if (hold) {
       excluded.push(h.provider + ": " + hold);
       seen.add(h.provider);
@@ -246,20 +383,27 @@ export function rank(
   };
 }
 
-function historyFor(root: string): Sample[] {
+function historyFor(root: string): HistorySample[] {
   const file = join(root, "history.jsonl");
   return existsSync(file)
     ? readFileSync(file, "utf8")
         .split("\n")
         .filter(Boolean)
-        .map((line) => JSON.parse(line))
+        .flatMap((line) => {
+          try {
+            const entry = JSON.parse(line);
+            return typeof entry?.id === "string" ? [entry] : [];
+          } catch {
+            return [];
+          }
+        })
     : [];
 }
 
 export function project(
   approvals: Approval[],
   health: Health[],
-  history: Sample[] = [],
+  history: HistorySample[] = [],
 ) {
   const load = recent(history);
   return approvals.map((a) => {
@@ -291,7 +435,13 @@ export async function route(
       (a.builder === "auto" || a.builder === p) &&
       p !== a.reviewer,
   );
-  return rank(a, await discover(dir, roles), history, undefined, restrictions);
+  return rank(
+    a,
+    await discover(dir, roles, restrictions?.unattended),
+    history,
+    undefined,
+    restrictions,
+  );
 }
 
 export function record(dir: string, event: object) {

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   ProviderError,
+  outcomes,
   isProvider,
   PROVIDERS,
   type Provider,
@@ -525,7 +526,10 @@ export async function overnight(
         );
         if (before.role !== provider || !before.remaining)
           throw Error("Quota record mismatch.");
-        const after = await balance(provider);
+        const measured = outcomes(folder).find(
+          (c) => c.role === provider && c.mode === "build" && c.start >= start,
+        );
+        const after = measured ? measured.after : await balance(provider);
         const hold =
           spendHold(before.remaining, after) ??
           (jobError instanceof ProviderError

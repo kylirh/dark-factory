@@ -11,8 +11,38 @@ export type Balance = {
   fiveHour: number | null;
   weekly: number;
   hold?: string;
+  weeklyResetAt?: number;
+  fiveHourResetAt?: number;
+};
+export type QuotaCost = {
+  weekly?: number;
+  fiveHour?: number;
+  excluded?: string;
 };
 export class QuotaSkip extends Error {}
+
+const FIVE_HOUR_MS = 18_000_000;
+const WEEKLY_MS = 604_800_000;
+
+function validReset(
+  ms: number,
+  maxMs: number,
+  now: number,
+): number | undefined {
+  return Number.isFinite(ms) && ms > now && ms <= now + maxMs + 300_000
+    ? ms
+    : undefined;
+}
+
+function attachResets(
+  b: Balance,
+  fiveHourResetAt?: number,
+  weeklyResetAt?: number,
+): Balance {
+  if (fiveHourResetAt !== undefined) b.fiveHourResetAt = fiveHourResetAt;
+  if (weeklyResetAt !== undefined) b.weeklyResetAt = weeklyResetAt;
+  return b;
+}
 
 function percent(n: unknown): number {
   if (typeof n !== "number" || !Number.isFinite(n) || n < 0 || n > 100)
@@ -24,6 +54,7 @@ export function parseBalance(
   role: Provider,
   raw: string,
   allowGrokPremium = false,
+  now = Date.now(),
 ): Balance {
   if (role === "claude") {
     const text = stripVTControlCharacters(raw).replace(/\s/g, "").toLowerCase();
@@ -54,12 +85,14 @@ export function parseBalance(
   }
   const data = JSON.parse(raw);
   if (role === "grok") {
+    const resetsAt =
+      typeof data.resetsAt === "string" ? Date.parse(data.resetsAt) : NaN;
     if (
       data.status !== "ok" ||
       data.period !== "weekly" ||
       !data.plan ||
       data.partialFailure != null ||
-      !(Date.parse(data.resetsAt) > Date.now())
+      !(resetsAt > now)
     )
       throw Error("Invalid or stale Grok usage");
     const result: Balance = {
@@ -78,23 +111,34 @@ export function parseBalance(
         result.hold = "Grok 45% weekly safety reserve reached";
     } else if (billing?.mode !== "disabled")
       result.hold = "Grok pay-as-you-go not confirmed disabled";
-    return result;
+    return attachResets(
+      result,
+      undefined,
+      validReset(resetsAt, WEEKLY_MS, now),
+    );
   }
   if (role === "gemini") {
     const buckets = data.command.data.groups.find(
       (g: { name: string }) => g.name === "Gemini Models",
     ).buckets;
+    const bucket = (id: string) =>
+      buckets.find((b: { id: string }) => b.id === id);
     const remaining = (id: string) => {
-      const n = buckets.find(
-        (b: { id: string }) => b.id === id,
-      )?.remaining_fraction;
+      const n = bucket(id)?.remaining_fraction;
       if (typeof n !== "number") throw Error("Missing Gemini limit");
       return percent(n * 100);
     };
-    return {
-      fiveHour: remaining("gemini-5h"),
-      weekly: remaining("gemini-weekly"),
+    const resetOf = (id: string, maxMs: number) => {
+      const t = bucket(id)?.reset_time;
+      return typeof t === "string"
+        ? validReset(Date.parse(t), maxMs, now)
+        : undefined;
     };
+    return attachResets(
+      { fiveHour: remaining("gemini-5h"), weekly: remaining("gemini-weekly") },
+      resetOf("gemini-5h", FIVE_HOUR_MS),
+      resetOf("gemini-weekly", WEEKLY_MS),
+    );
   }
   const limit = data.result.rateLimits;
   if (
@@ -114,7 +158,15 @@ export function parseBalance(
     limit.credits?.unlimited !== false
   )
     result.hold = "Codex credit balance not confirmed empty";
-  return result;
+  return attachResets(
+    result,
+    typeof limit.primary.resetsAt === "number"
+      ? validReset(limit.primary.resetsAt * 1000, FIVE_HOUR_MS, now)
+      : undefined,
+    typeof limit.secondary.resetsAt === "number"
+      ? validReset(limit.secondary.resetsAt * 1000, WEEKLY_MS, now)
+      : undefined,
+  );
 }
 
 /** Percentage points since this call began, including concurrent account use. */
@@ -140,6 +192,103 @@ export function reason(b: Balance | null): string | undefined {
   if (b.fiveHour !== null && b.fiveHour < 20)
     return "Five-hour allowance below 20%";
   return b.hold;
+}
+
+export function unattendedHold(
+  b: Balance | null,
+  now = Date.now(),
+): string | undefined {
+  const base = reason(b);
+  if (base) return base;
+  const hour = new Date(now).getHours();
+  if (b && b.fiveHour !== null && hour >= 8 && hour < 20 && b.fiveHour < 30)
+    return "Five-hour allowance below 30% during interactive hours";
+  return undefined;
+}
+
+function crossedReset(
+  prev: number | undefined,
+  next: number | undefined,
+  end: number,
+): boolean {
+  return (
+    (prev !== undefined && (!Number.isFinite(prev) || prev <= end)) ||
+    (next !== undefined && (!Number.isFinite(next) || next <= end)) ||
+    (prev !== undefined && next !== undefined && Math.abs(next - prev) > 60_000)
+  );
+}
+
+/** Estimate percentage-point quota cost of one isolated call. Estimates only. */
+export function quotaCost(
+  before: Balance | null,
+  after: Balance | null,
+  start: number,
+  end: number,
+  overlap = false,
+): QuotaCost {
+  if (overlap) return { excluded: "Overlapping factory usage" };
+  if (!before || !after) return { excluded: "Missing quota snapshot" };
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start)
+    return { excluded: "Invalid call window" };
+  const reasons: string[] = [];
+  const measure = (
+    prev: number | null,
+    next: number | null,
+    prevReset: number | undefined,
+    nextReset: number | undefined,
+    spike: number,
+    label: string,
+  ): { value?: number; spike?: string } => {
+    if (
+      prev === null ||
+      next === null ||
+      !Number.isFinite(prev) ||
+      !Number.isFinite(next)
+    ) {
+      reasons.push(`Missing ${label} balance`);
+      return {};
+    }
+    if (crossedReset(prevReset, nextReset, end)) {
+      reasons.push(`${label} reset window crossed or stale`);
+      return {};
+    }
+    const delta = Number((prev - next).toFixed(4));
+    if (delta < 0) {
+      reasons.push(`Negative ${label} delta`);
+      return {};
+    }
+    if (delta === 0) {
+      reasons.push(`Zero ${label} delta (delayed)`);
+      return {};
+    }
+    return delta >= spike
+      ? { spike: `${label} spike (>=${spike} pp)` }
+      : { value: delta };
+  };
+  const w = measure(
+    before.weekly,
+    after.weekly,
+    before.weeklyResetAt,
+    after.weeklyResetAt,
+    5,
+    "Weekly",
+  );
+  if (w.spike) return { excluded: w.spike };
+  const f = measure(
+    before.fiveHour,
+    after.fiveHour,
+    before.fiveHourResetAt,
+    after.fiveHourResetAt,
+    15,
+    "Five-hour",
+  );
+  if (f.spike) return { excluded: f.spike };
+  if (w.value === undefined && f.value === undefined)
+    return { excluded: reasons[0] ?? "No usable quota delta" };
+  return {
+    ...(w.value !== undefined ? { weekly: w.value } : {}),
+    ...(f.value !== undefined ? { fiveHour: f.value } : {}),
+  };
 }
 
 async function codex(env: NodeJS.ProcessEnv): Promise<string> {
@@ -213,7 +362,10 @@ send -- "\003\003"
 expect eof
 `;
 
-export async function balance(role: Provider): Promise<Balance | null> {
+export async function balance(
+  role: Provider,
+  strictBilling = false,
+): Promise<Balance | null> {
   const env: NodeJS.ProcessEnv = { ...process.env, TERM: "xterm-256color" };
   for (const key of Object.keys(env))
     if (
@@ -250,7 +402,7 @@ export async function balance(role: Provider): Promise<Balance | null> {
         /* No local override. */
       }
     }
-    return parseBalance(role, cli.stdout, allowGrok);
+    return parseBalance(role, cli.stdout, allowGrok && !strictBilling);
   } catch {
     return null;
   }

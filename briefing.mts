@@ -40,7 +40,13 @@ export function briefing(root: string, ack?: string): string {
     const calls = read("calls.jsonl")
       .split("\n")
       .filter(Boolean)
-      .map((line) => JSON.parse(line))
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line)];
+        } catch {
+          return [];
+        }
+      })
       .filter((c) => c.start > since && c.mode !== "review");
     if (!calls.length) continue;
     const usage = read("usage.log")

@@ -859,6 +859,12 @@ export function integrate(dir: string): string {
         return finish("Review hold: local or origin main moved before push.");
       }
 
+      if (existsSync(join(jobDir, "auto.json")))
+        writeFileSync(
+          join(jobDir, "integration-intent.json"),
+          JSON.stringify({ commit, base: expectedMain }),
+          { flag: "wx", mode: 0o600 },
+        );
       const pushed = runGit(tempWorktree, [
         "push",
         "origin",
@@ -904,7 +910,8 @@ export function integrate(dir: string): string {
       }
 
       try {
-        record(jobDir, { applied: true, commit });
+        if (!existsSync(join(jobDir, "auto.json")))
+          record(jobDir, { applied: true, commit });
       } catch {
         // Never throw after a completed push.
       }

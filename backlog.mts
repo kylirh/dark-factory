@@ -376,6 +376,7 @@ export function designSnapshot(
   reviewer: Provider,
   id = basename(dir),
   sibling = resolve(dir, "../../../dark-war"),
+  continuation = false,
 ): string {
   const { source, goal, base, issue, approval: a } = job;
   const hasProvenance =
@@ -421,7 +422,7 @@ export function designSnapshot(
         a.designPlanner === reviewer ||
         !a.refinementDate ||
         !ISO_DATE.test(a.refinementDate))) ||
-    existsSync(join(dir, "calls.jsonl"))
+    (!continuation && existsSync(join(dir, "calls.jsonl")))
   )
     throw Error(
       "Expected a fresh exact-path Dark War approval with an independent reviewer.",
@@ -463,17 +464,20 @@ export function verifyReviewed(
   dir: string,
   job: Job,
   loadIssue: (number: number) => LiveIssue = fetchLiveIssue,
+  continuation = false,
 ): void {
   const reviewer = job.approval?.designReviewer;
   if (
     !reviewer ||
     !job.designReview?.digest ||
-    job.designReview.digest !== designSnapshot(dir, job, reviewer)
+    job.designReview.digest !==
+      designSnapshot(dir, job, reviewer, undefined, undefined, continuation)
   )
     throw Error("Missing or changed design approval.");
   const { source, base } = job;
   verifyTrustedMain(source, base);
-  if (!clean(join(dir, "work"), base)) throw Error("Stale or dirty checkout.");
+  if (!continuation && !clean(join(dir, "work"), base))
+    throw Error("Stale or dirty checkout.");
   const a = job.approval!;
   if (
     a.issueFingerprint !== undefined ||

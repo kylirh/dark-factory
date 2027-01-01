@@ -1,5 +1,13 @@
 /** Bounded provider calls. A subscription login check cannot verify billing settings. */
-import { balance, reason, QuotaSkip, spendHold } from "./quota.mts";
+import {
+  balance,
+  reason,
+  QuotaSkip,
+  spendHold,
+  unattendedHold,
+  quotaCost,
+  type Balance,
+} from "./quota.mts";
 import {
   finishProgress,
   sampleProgress,
@@ -7,7 +15,17 @@ import {
   type ProgressTracker,
 } from "./progress.mts";
 import { execFile, spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  unlinkSync,
+  statSync,
+} from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 export type Provider = "codex" | "claude" | "gemini" | "grok";
@@ -107,13 +125,74 @@ function providerResult(stdout: string) {
   throw new ProviderError("Invalid provider response. Inspect the run log.");
 }
 
+export interface Outcome {
+  role: Provider;
+  model?: string;
+  task?: string;
+  mode: string;
+  start: number;
+  ms: number;
+  tokens?: number;
+  before: Balance;
+  after: Balance | null;
+  hold?: string;
+  quotaCost: ReturnType<typeof quotaCost>;
+  exit: number | null;
+}
+export function outcomes(dir: string): Outcome[] {
+  const file = join(dir, "outcomes.jsonl");
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .flatMap((line) => {
+      try {
+        return line ? [JSON.parse(line)] : [];
+      } catch {
+        return [];
+      }
+    });
+}
+
+// Mark both calls when the same subscription is being measured concurrently.
+function measuring(role: Provider) {
+  const root = join(import.meta.dirname, "runs", ".measure", role);
+  mkdirSync(root, { recursive: true });
+  const file = join(root, process.pid + "-" + randomUUID());
+  writeFileSync(file, "", { flag: "wx" });
+  const overlap = () =>
+    readdirSync(root).some((name) => {
+      if (join(root, name) === file) return false;
+      try {
+        process.kill(Number(name.split("-")[0]), 0);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  const generation = () => statSync(root, { bigint: true }).mtimeNs;
+  const initial = generation();
+  const concurrent = overlap();
+  return () => {
+    const result = concurrent || initial !== generation() || overlap();
+    unlinkSync(file);
+    return result;
+  };
+}
+
 export async function agent(
   dir: string,
   role: string,
   run: boolean,
   extra = "",
   builder = role === "codex",
-  choice?: { model: string; effort: string; structured?: boolean },
+  choice?: {
+    model: string;
+    effort: string;
+    structured?: boolean;
+    task?: string;
+    unattended?: boolean;
+    beforeLaunch?: () => void;
+  },
   paths: string[] = [],
 ): Promise<string> {
   if (!isProvider(role)) throw Error("Choose codex, claude, gemini or grok.");
@@ -148,164 +227,201 @@ export async function agent(
     choice?.effort,
     paths,
   );
-  const remaining = await balance(role);
-  const skip = reason(remaining);
-  appendFileSync(
-    join(dir, "quota.jsonl"),
-    JSON.stringify({ role, checkedAt: Date.now(), remaining, skip }) + "\n",
-  );
-  if (skip) throw new QuotaSkip(role + " skipped: " + skip);
-  const start = Date.now();
-  appendFileSync(
-    join(dir, "calls.jsonl"),
-    JSON.stringify({
+  const finishMeasurement = measuring(role);
+  let measured = false;
+  try {
+    const remaining = await balance(role, choice?.unattended);
+    const skip = choice?.unattended
+      ? unattendedHold(remaining)
+      : reason(remaining);
+    appendFileSync(
+      join(dir, "quota.jsonl"),
+      JSON.stringify({ role, checkedAt: Date.now(), remaining, skip }) + "\n",
+    );
+    if (skip) throw new QuotaSkip(role + " skipped: " + skip);
+    choice?.beforeLaunch?.();
+    const start = Date.now();
+    appendFileSync(
+      join(dir, "calls.jsonl"),
+      JSON.stringify({
+        role,
+        model: choice?.model,
+        mode: builder ? "build" : "review",
+        start,
+        bytes: Buffer.byteLength(prompt),
+      }) + "\n",
+    );
+    // agy takes the complete print prompt as one argument and ignores piped text.
+    const args = role === "gemini" ? [...flags, "-p", prompt] : flags;
+    let interrupted: string | undefined;
+    let tracker: ProgressTracker | undefined;
+    if (builder) {
+      try {
+        tracker = startProgress(
+          dir,
+          join(dir, "work"),
+          paths,
+          start,
+          remaining!,
+        );
+      } catch {
+        tracker = undefined;
+      }
+    }
+    const output = await new Promise<{
+      stdout: string;
+      stderr: string;
+      status: number | null;
+      error: Error | null;
+    }>((resolve) => {
+      const child = execFile(
+        cli,
+        args,
+        {
+          env,
+          cwd: builder ? join(dir, "work") : dir,
+          encoding: "utf8",
+          timeout: builder ? 900000 : 120000,
+          killSignal: "SIGKILL",
+          maxBuffer: 4000000,
+        },
+        (error, stdout, stderr) => {
+          clearInterval(timer);
+          resolve({
+            stdout,
+            stderr,
+            error,
+            status: error
+              ? typeof error.code === "number"
+                ? error.code
+                : null
+              : 0,
+          });
+        },
+      );
+      child.stdin?.on("error", () => {
+        /* CLI may exit before reading stdin. */
+      });
+      child.stdin?.end(role === "gemini" ? undefined : prompt);
+      let probing = false;
+      const timer = setInterval(async () => {
+        if (probing || child.killed || child.exitCode !== null) return;
+        probing = true;
+        try {
+          const current = await balance(role, choice?.unattended);
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          const hold = spendHold(remaining!, current);
+          if (hold && child.kill("SIGKILL")) interrupted = hold;
+          else if (tracker && !interrupted) {
+            const tick = sampleProgress(tracker, Date.now(), current);
+            if (tick.warn) console.error("Progress warning: " + tick.reason);
+            if (tick.stop && child.kill("SIGKILL")) interrupted = tick.reason;
+          }
+        } catch {
+          /* Quota or progress telemetry must not stop the builder. */
+        } finally {
+          probing = false;
+        }
+      }, 60000);
+    });
+    if (tracker) {
+      try {
+        finishProgress(tracker, Date.now(), interrupted);
+      } catch {
+        /* Progress telemetry must not hide the provider result. */
+      }
+    }
+    writeFileSync(
+      join(dir, role + "-" + start + ".log"),
+      [output.stdout, output.stderr, output.error?.message].join("\n"),
+    );
+    const parsed = parseProviderOutput(
+      role,
+      output.stdout ?? "",
+      output.stderr ?? "",
+    );
+    appendFileSync(
+      join(dir, "usage.log"),
+      [
+        role,
+        builder ? "build" : "review",
+        start,
+        Date.now() - start + "ms",
+        "tokens",
+        parsed.tokens,
+        "exit",
+        output.status ?? "interrupted",
+      ].join(" ") + "\n",
+    );
+    const end = Date.now();
+    const after = await balance(role, choice?.unattended).catch(() => null);
+    const overlap = finishMeasurement();
+    measured = true;
+    const outcome: Outcome = {
       role,
       model: choice?.model,
+      task: choice?.task,
       mode: builder ? "build" : "review",
       start,
-      bytes: Buffer.byteLength(prompt),
-    }) + "\n",
-  );
-  // agy takes the complete print prompt as one argument and ignores piped text.
-  const args = role === "gemini" ? [...flags, "-p", prompt] : flags;
-  let interrupted: string | undefined;
-  let tracker: ProgressTracker | undefined;
-  if (builder) {
-    try {
-      tracker = startProgress(dir, join(dir, "work"), paths, start, remaining!);
-    } catch {
-      tracker = undefined;
+      ms: end - start,
+      tokens:
+        parsed.tokens === "unknown"
+          ? undefined
+          : Number(parsed.tokens.replaceAll(",", "")),
+      before: remaining!,
+      after,
+      hold: spendHold(remaining!, after),
+      quotaCost: quotaCost(remaining, after, start, Date.now(), overlap),
+      exit: output.status,
+    };
+    appendFileSync(join(dir, "outcomes.jsonl"), JSON.stringify(outcome) + "\n");
+    if (interrupted)
+      throw new ProviderError("Stopped during call: " + interrupted);
+    if (role === "grok" && /permission required:/i.test(output.stderr))
+      throw new ProviderError(
+        "Grok needed interactive permission. Inspect the retained session.",
+      );
+    if (role === "grok" && output.status === 0) {
+      const result = providerResult(output.stdout);
+      if (
+        result.is_error ||
+        result.isError ||
+        result.error ||
+        (result.subtype && result.subtype !== "success") ||
+        typeof result.result !== "string" ||
+        !result.result.trim()
+      )
+        throw new ProviderError(
+          "Grok did not return a successful result. Inspect the run log.",
+        );
     }
-  }
-  const output = await new Promise<{
-    stdout: string;
-    stderr: string;
-    status: number | null;
-    error: Error | null;
-  }>((resolve) => {
-    const child = execFile(
-      cli,
-      args,
-      {
-        env,
-        cwd: builder ? join(dir, "work") : dir,
-        encoding: "utf8",
-        timeout: builder ? 900000 : 120000,
-        killSignal: "SIGKILL",
-        maxBuffer: 4000000,
-      },
-      (error, stdout, stderr) => {
-        clearInterval(timer);
-        resolve({
-          stdout,
-          stderr,
-          error,
-          status: error
-            ? typeof error.code === "number"
-              ? error.code
-              : null
-            : 0,
-        });
-      },
-    );
-    child.stdin?.on("error", () => {
-      /* CLI may exit before reading stdin. */
-    });
-    child.stdin?.end(role === "gemini" ? undefined : prompt);
-    let probing = false;
-    const timer = setInterval(async () => {
-      if (probing || child.killed || child.exitCode !== null) return;
-      probing = true;
-      try {
-        const current = await balance(role);
-        if (child.exitCode !== null || child.signalCode !== null) return;
-        const hold = spendHold(remaining!, current);
-        if (hold && child.kill("SIGKILL")) interrupted = hold;
-        else if (tracker && !interrupted) {
-          const tick = sampleProgress(tracker, Date.now(), current);
-          if (tick.warn) console.error("Progress warning: " + tick.reason);
-          if (tick.stop && child.kill("SIGKILL")) interrupted = tick.reason;
-        }
-      } catch {
-        /* Quota or progress telemetry must not stop the builder. */
-      } finally {
-        probing = false;
-      }
-    }, 60000);
-  });
-  if (tracker) {
-    try {
-      finishProgress(tracker, Date.now(), interrupted);
-    } catch {
-      /* Progress telemetry must not hide the provider result. */
-    }
-  }
-  writeFileSync(
-    join(dir, role + "-" + start + ".log"),
-    [output.stdout, output.stderr, output.error?.message].join("\n"),
-  );
-  const parsed = parseProviderOutput(
-    role,
-    output.stdout ?? "",
-    output.stderr ?? "",
-  );
-  appendFileSync(
-    join(dir, "usage.log"),
-    [
-      role,
-      builder ? "build" : "review",
-      start,
-      Date.now() - start + "ms",
-      "tokens",
-      parsed.tokens,
-      "exit",
-      output.status ?? "interrupted",
-    ].join(" ") + "\n",
-  );
-  if (interrupted)
-    throw new ProviderError("Stopped during call: " + interrupted);
-  if (role === "grok" && /permission required:/i.test(output.stderr))
-    throw new ProviderError(
-      "Grok needed interactive permission. Inspect the retained session.",
-    );
-  if (role === "grok" && output.status === 0) {
-    const result = providerResult(output.stdout);
     if (
-      result.is_error ||
-      result.isError ||
-      result.error ||
-      (result.subtype && result.subtype !== "success") ||
-      typeof result.result !== "string" ||
-      !result.result.trim()
-    )
+      (role === "gemini" || role === "claude") &&
+      output.stdout?.trimStart().startsWith("{")
+    ) {
+      const result = providerResult(output.stdout);
+      if (result.is_error)
+        throw new ProviderError(
+          "Provider returned an error. Inspect the run log.",
+        );
+      if (result.denied_actions?.length)
+        throw new ProviderError(
+          "Antigravity reported a denied tool request. Inspect the provider log before retrying.",
+        );
+      if (result.status && result.status !== "SUCCESS")
+        throw new ProviderError(
+          "Antigravity returned an unsuccessful status. Inspect the provider log.",
+        );
+    }
+    if (output.status !== 0)
       throw new ProviderError(
-        "Grok did not return a successful result. Inspect the run log.",
+        "Provider stopped. Inspect the run log. No automatic retry.",
       );
+    if (!choice?.structured) console.log(parsed.text);
+    return parsed.text;
+  } finally {
+    if (!measured) finishMeasurement();
   }
-  if (
-    (role === "gemini" || role === "claude") &&
-    output.stdout?.trimStart().startsWith("{")
-  ) {
-    const result = providerResult(output.stdout);
-    if (result.is_error)
-      throw new ProviderError(
-        "Provider returned an error. Inspect the run log.",
-      );
-    if (result.denied_actions?.length)
-      throw new ProviderError(
-        "Antigravity reported a denied tool request. Inspect the provider log before retrying.",
-      );
-    if (result.status && result.status !== "SUCCESS")
-      throw new ProviderError(
-        "Antigravity returned an unsuccessful status. Inspect the provider log.",
-      );
-  }
-  if (output.status !== 0)
-    throw new ProviderError(
-      "Provider stopped. Inspect the run log. No automatic retry.",
-    );
-  if (!choice?.structured) console.log(parsed.text);
-  return parsed.text;
 }
 
 export function cleanEnv() {

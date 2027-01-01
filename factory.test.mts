@@ -815,7 +815,12 @@ test("Grok weekly usage requires current limits and disabled paid usage", () => 
         ...patch,
       }),
     );
-  assert.deepEqual(usage({}), { weekly: 57.5, fiveHour: null });
+  const weeklyResetAt = Date.now() + 86400000;
+  assert.deepEqual(usage({ resetsAt: new Date(weeklyResetAt).toISOString() }), {
+    weekly: 57.5,
+    fiveHour: null,
+    weeklyResetAt,
+  });
   assert.equal(reason(usage({})), undefined);
   assert.match(reason(usage({ usedPercent: 70 }))!, /reserve/);
   for (const payAsYouGo of [undefined, { mode: "enabled" }])

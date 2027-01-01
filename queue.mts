@@ -9,7 +9,13 @@ import {
   type RouteRestrictions,
 } from "./routing.mts";
 import { QuotaSkip } from "./quota.mts";
-import { agent, ProviderError, isProvider, type Provider } from "./agents.mts";
+import {
+  agent,
+  outcomes,
+  ProviderError,
+  isProvider,
+  type Provider,
+} from "./agents.mts";
 
 export class VerificationError extends Error {}
 
@@ -353,23 +359,21 @@ export async function executeJob(
     throw e;
   } finally {
     if (selected && existsSync(join(dir, "calls.jsonl"))) {
-      const lines = existsSync(join(dir, "usage.log"))
-        ? readFileSync(join(dir, "usage.log"), "utf8")
-            .split("\n")
-            .filter((l) => l.includes(" build "))
-        : [];
-      const counts = lines.map((l) =>
-        Number(l.split(" tokens ")[1]?.split(" ")[0].replaceAll(",", "")),
+      const builds = outcomes(dir).filter(
+        (c) => c.mode === "build" && c.start >= start,
       );
-      record(dir, {
-        ...selected,
-        ok: passed,
-        ms: Date.now() - start,
-        tokens:
-          counts.length && counts.every(Number.isFinite)
-            ? counts.reduce((a, b) => a + b)
-            : undefined,
-      });
+      if (!builds.length)
+        record(dir, { ...selected, ok: false, ms: Date.now() - start });
+      builds.forEach((c, i) =>
+        record(dir, {
+          ...selected,
+          start: c.start,
+          ok: passed && i === builds.length - 1,
+          ms: c.ms,
+          tokens: c.tokens,
+          quotaCost: c.quotaCost,
+        }),
+      );
     }
   }
 }

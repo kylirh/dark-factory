@@ -32,6 +32,7 @@ import {
   closeSync,
   unlinkSync,
 } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { resolve, join } from "node:path";
 
 const root = join(import.meta.dirname, "runs");
@@ -46,7 +47,7 @@ function git(cwd: string, ...args: string[]): string {
   }).trimEnd();
 }
 // Build a temporary index so status also notices edits to untracked files.
-function snapshot(dir: string): string {
+export function snapshot(dir: string): string {
   const cwd = join(dir, "work"),
     index = join(dir, "index-" + process.pid);
   const run = (...args: string[]): string =>
@@ -91,6 +92,7 @@ async function main(): Promise<void> {
           model: selected?.model,
           score: selected?.score,
           priorJobs: selected?.recentJobs,
+          estimate: selected?.explanation,
           rationale,
         };
       }),
@@ -334,11 +336,12 @@ async function main(): Promise<void> {
   }
 }
 
-async function runVerified(
+export async function runVerified(
   dir: string,
   queued: boolean,
   skipInstall: boolean,
   restrictions?: RouteRestrictions,
+  formattedTree?: (tree: string) => void,
 ): Promise<void> {
   const file = join(dir, "job.json"),
     cwd = join(dir, "work");
@@ -416,7 +419,7 @@ async function runVerified(
         if (!reuseInstall) step("npm", "ci");
         if (formatted.length && existsSync(join(cwd, "package.json"))) {
           const prettier = join(cwd, "node_modules/.bin/prettier");
-          if (queued) {
+          if (queued || formattedTree) {
             if (snapshot(dir) !== before)
               throw Error("Source changed during install.");
             step(prettier, "--write", "--", ...formatted);
@@ -441,6 +444,7 @@ async function runVerified(
           }
           step(prettier, "--check", "--", ...formatted);
         }
+        formattedTree?.(before);
         step("npm", "run", "type-check");
         step("npm", "test");
         step("npm", "run", "build:ts");
@@ -483,9 +487,10 @@ async function runVerified(
     throw e;
   }
 }
-try {
-  await main();
-} catch (e) {
-  console.error((e as Error).message);
-  process.exitCode = 1;
-}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  try {
+    await main();
+  } catch (e) {
+    console.error((e as Error).message);
+    process.exitCode = 1;
+  }
