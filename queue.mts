@@ -42,6 +42,10 @@ export interface Approval {
   model?: string;
   reviewer?: Provider;
   designReviewer?: Provider;
+  designPlanner?: Provider;
+  issueFingerprint?: string;
+  proposalHash?: string;
+  refinementDate?: string;
   fix: boolean;
   review: boolean;
   screenshot?: boolean;

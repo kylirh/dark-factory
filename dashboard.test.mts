@@ -415,3 +415,45 @@ test("inspects runs/.checking live, stale, eperm, and garbled without stealing t
   assert.equal(garbledData.lock.state, "unknown-owner");
   assert.equal(readFileSync(lockFile, "utf8"), "garbled-lock-data");
 });
+
+test("shows the last design decision without leaking prompts or trusting markup", (t) => {
+  const runsDir = makeTempDir();
+  t.after(() => rmSync(runsDir, { recursive: true, force: true }));
+  writeFileSync(
+    join(runsDir, "refinement.json"),
+    JSON.stringify({
+      updatedAt: Date.now(),
+      state: "held",
+      planner: "claude",
+      reviewer: "grok",
+      number: 83,
+      tokens: 2345,
+      reason: "<script>bad</script>",
+      prompt: "private-design-text",
+    }),
+  );
+  const html = renderDashboardHtml(collectDashboardData({ runsDir }));
+  assert.match(html, /Latest issue refinement/);
+  assert.match(html, /Review by grok/);
+  assert.match(html, /2,345 reported tokens/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /private-design-text|<script>/);
+});
+
+test("a newly queued issue no longer appears among unassigned candidates", (t) => {
+  const runsDir = makeTempDir();
+  t.after(() => rmSync(runsDir, { recursive: true, force: true }));
+  const url = "https://github.com/kylirh/dark-war/issues/48";
+  writeFileSync(
+    join(runsDir, "backlog.json"),
+    JSON.stringify({ next: [{ url, number: 48, title: "Light" }] }),
+  );
+  mkdirSync(join(runsDir, "new-job"));
+  writeFileSync(
+    join(runsDir, "new-job", "job.json"),
+    JSON.stringify({ issue: url, status: "queued" }),
+  );
+  const data = collectDashboardData({ runsDir });
+  assert.equal(data.counts.queued, 1);
+  assert.equal(data.backlog.next.length, 0);
+});

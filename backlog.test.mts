@@ -11,7 +11,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { park, sync } from "./backlog.mts";
+import {
+  designSnapshot,
+  fetchLiveIssue,
+  issueFingerprint,
+  park,
+  sync,
+  verifyReviewed,
+  type LiveIssue,
+} from "./backlog.mts";
 import { acquire, writeJson } from "./lock.mts";
 import { approve, pending } from "./queue.mts";
 import { rank } from "./routing.mts";
@@ -316,4 +324,125 @@ test("gameplay terms do not create false dependencies and milestones stay displa
   assert.match(JSON.stringify(held), /Compare three ridge seeds/);
   assert.deepEqual(promoted, []);
   assert.deepEqual(pending(root), []);
+});
+
+test("issueFingerprint uses fixed order with sorted labels and excludes comments; verifyReviewed checks live revision", (t) => {
+  const { dir, root, source, file } = fixture(t);
+  const liveA: LiveIssue = {
+    number: 83,
+    url: origin + "/issues/83",
+    title: "Fix callout gesture cancel",
+    body: "Gesture stays open on fast drag. Run npm test to verify.",
+    labels: [{ name: "bug" }, { name: "client" }],
+    state: "OPEN",
+    author: { login: "kylirh" },
+  };
+  const liveB: LiveIssue = {
+    ...liveA,
+    labels: [{ name: "client" }, { name: "bug" }],
+  };
+  const fp = issueFingerprint(liveA);
+  assert.equal(fp, issueFingerprint(liveB));
+  assert.notEqual(
+    fp,
+    issueFingerprint({ ...liveA, title: "Fix callout gesture cancel!" }),
+  );
+  assert.notEqual(
+    fp,
+    issueFingerprint({ ...liveA, author: { login: "other" } }),
+  );
+
+  const liveFile = join(dir, "live-issue.json");
+  writeFileSync(
+    join(dir, "gh"),
+    [
+      "#!/bin/sh",
+      "set -eu",
+      'if [ "$1" = "issue" ] && [ "$2" = "view" ]; then',
+      '  test "$4 $5 $6" = "-R kylirh/dark-war --json"',
+      '  test "$7" = "number,url,title,body,labels,state,author"',
+      `  test ! -f "${join(dir, "gh-view-fail")}"`,
+      `  cat "${liveFile}"`,
+      "  exit 0",
+      "fi",
+      'test "$1 $2 $3 $4 $5 $6 $7 $8" = "issue list -R kylirh/dark-war --state open --limit 501"',
+      'cat "' + join(dir, "issues") + '"',
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+
+  // Missing author field fails closed.
+  writeJson(liveFile, {
+    number: 83,
+    url: liveA.url,
+    title: liveA.title,
+    body: liveA.body,
+    labels: liveA.labels,
+    state: "OPEN",
+  });
+  assert.throws(() => fetchLiveIssue(83), /Invalid live issue/);
+
+  // Extra comments field in raw JSON is ignored by fingerprint.
+  writeJson(liveFile, { ...liveA, comments: [{ body: "ignored comment" }] });
+  assert.equal(issueFingerprint(fetchLiveIssue(83)), fp);
+
+  // Build a refined job and check verifyReviewed against live revision & tampering.
+  const id = "refine-83-test";
+  const jobDir = join(root, id);
+  const brief = "Fix callout gesture cancel\nBase " + base + "\n";
+  const proposalHash = "b".repeat(64);
+  mkdirSync(join(jobDir, "work"), { recursive: true });
+  writeFileSync(join(jobDir, "brief.md"), brief);
+  const job = {
+    source,
+    base,
+    goal: "Fix callout gesture cancel",
+    issue: liveA.url,
+    status: "queued",
+    approval: {
+      ...approve(brief, [
+        "src/client/systems/callout.ts",
+        "src/client/systems/callout.test.ts",
+      ]),
+      designReviewer: "grok" as const,
+      designPlanner: "claude" as const,
+      issueFingerprint: fp,
+      proposalHash,
+      refinementDate: "2026-12-31",
+    },
+    designReview: {
+      token: "tok-1",
+      planner: "claude" as const,
+      reviewer: "grok" as const,
+      proposalHash,
+      issueFingerprint: fp,
+      digest: "",
+    },
+  };
+  job.designReview.digest = designSnapshot(jobDir, job, "grok");
+  writeJson(file(id), job);
+
+  // Passes when live issue matches.
+  verifyReviewed(jobDir, job);
+
+  // Fails when issue body changes.
+  writeJson(liveFile, { ...liveA, body: liveA.body + " edited" });
+  assert.throws(() => verifyReviewed(jobDir, job), /Stale or changed issue/);
+
+  // Fails when issue closes or author changes.
+  writeJson(liveFile, { ...liveA, state: "CLOSED" });
+  assert.throws(() => verifyReviewed(jobDir, job), /Stale or changed issue/);
+  writeJson(liveFile, { ...liveA, author: { login: "stranger" } });
+  assert.throws(() => verifyReviewed(jobDir, job), /Stale or changed issue/);
+
+  // Fails when gh fails.
+  writeJson(liveFile, liveA);
+  writeFileSync(join(dir, "gh-view-fail"), "");
+  assert.throws(() => verifyReviewed(jobDir, job));
+  rmSync(join(dir, "gh-view-fail"));
+
+  // Fails when provenance is tampered.
+  const tampered = structuredClone(job);
+  tampered.designReview.proposalHash = "c".repeat(64);
+  assert.throws(() => verifyReviewed(jobDir, tampered), /design approval/);
 });

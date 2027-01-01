@@ -1503,3 +1503,192 @@ exec /bin/sleep 10
     /exit interrupted/,
   );
 });
+
+import { designSnapshot, issueFingerprint } from "./backlog.mts";
+test("next enforces verifyReviewed live issue revision and excludes designReviewer for refined jobs", (t) => {
+  const rootDir = realpathSync(mkdtempSync(join(tmpdir(), "refined-next-")));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  const factoryDir = join(rootDir, "factory");
+  const source = join(rootDir, "dark-war");
+  const binDir = join(rootDir, "bin");
+  mkdirSync(factoryDir, { recursive: true });
+  mkdirSync(source, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  for (const f of FACTORY_FILES)
+    copyFileSync(join(import.meta.dirname, f), join(factoryDir, f));
+  mockBalance(factoryDir);
+
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync(realGit, args, { cwd, encoding: "utf8" }).trim();
+  git(source, "init", "-q", "-b", "main");
+  mkdirSync(join(source, "src/engine"), { recursive: true });
+  writeFileSync(
+    join(source, "src/engine/occlusion.ts"),
+    "export const x = 1;\n",
+  );
+  writeFileSync(
+    join(source, "src/engine/occlusion.test.ts"),
+    "export const t = 1;\n",
+  );
+  git(source, "add", ".");
+  git(
+    source,
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "-qm",
+    "base",
+  );
+  const base = git(source, "rev-parse", "HEAD");
+  git(
+    source,
+    "remote",
+    "add",
+    "origin",
+    "https://github.com/kylirh/dark-war.git",
+  );
+  git(source, "update-ref", "refs/remotes/origin/main", base);
+
+  const mockBin = (name: string, body: string) =>
+    writeFileSync(join(binDir, name), "#!/bin/sh\nset -eu\n" + body + "\n", {
+      mode: 0o755,
+    });
+  // Intercept only ls-remote so offline test verifies trusted main without network.
+  mockBin(
+    "git",
+    `if [ "$1" = "--no-optional-locks" ] && [ "$2" = "ls-remote" ]; then
+  printf '%s\\trefs/heads/main\\n' "${base}"
+  exit 0
+fi
+exec "${realGit}" "$@"`,
+  );
+  const liveIssueFile = join(rootDir, "live-issue.json");
+  mockBin(
+    "gh",
+    `test ! -f "${join(rootDir, "gh-fail")}"
+cat "${liveIssueFile}"`,
+  );
+  mockBin("npm", "exit 0");
+  mockBin("codex", "exit 1");
+  mockBin("agy", "exit 1");
+  mockBin(
+    "grok",
+    `if [ "$1" = models ]; then echo "  * grok-4.7"; exit 0; fi
+if [ "$1" = --help ]; then echo "--model --output-format --no-subagents --no-memory --disable-web-search --sandbox --permission-mode --tools --max-turns"; exit 0; fi
+if [ "$1" = whoami ]; then echo '{"isAuthenticated":true,"hasAccessToken":true,"hasRefreshToken":true}'; exit 0; fi
+echo "grok-should-not-build" > "${join(rootDir, "grok-built")}"
+exit 1`,
+  );
+  mockBin(
+    "claude",
+    `if [ "$1" = auth ]; then echo '{"authMethod":"claude.ai"}'; exit 0; fi
+if [ "$1" = --help ]; then echo "--model --effort --output-format --tools --strict-mcp-config --setting-sources --no-session-persistence --permission-mode"; exit 0; fi
+echo "export const x = 2;" > src/engine/occlusion.ts
+echo "export const t = 2;" > src/engine/occlusion.test.ts
+echo '{"result":"ok","usage":{"input_tokens":10,"output_tokens":5}}'`,
+  );
+
+  const liveIssue = {
+    number: 46,
+    url: "https://github.com/kylirh/dark-war/issues/46",
+    title: "Fix occlusion edge case",
+    body: "Verify with npm test.",
+    labels: [{ name: "bug" }],
+    state: "OPEN",
+    author: { login: "kylirh" },
+  };
+  const fp = issueFingerprint(liveIssue);
+  const proposalHash = "d".repeat(64);
+  const id = "refine-46-test";
+  const jobDir = join(factoryDir, "runs", id);
+  const workDir = join(jobDir, "work");
+  mkdirSync(jobDir, { recursive: true });
+  execFileSync(realGit, [
+    "clone",
+    "--quiet",
+    "--no-hardlinks",
+    "--no-checkout",
+    "--",
+    source,
+    workDir,
+  ]);
+  git(workDir, "switch", "--quiet", "-c", "factory/" + id, base);
+  git(workDir, "remote", "remove", "origin");
+  const brief = "Fix occlusion edge case\nBase " + base + "\n";
+  writeFileSync(join(jobDir, "brief.md"), brief);
+  const job = {
+    source,
+    base,
+    goal: "Fix occlusion edge case",
+    issue: liveIssue.url,
+    status: "queued",
+    approval: {
+      ...approve(brief, [
+        "src/engine/occlusion.ts",
+        "src/engine/occlusion.test.ts",
+      ]),
+      designReviewer: "grok" as const,
+      designPlanner: "claude" as const,
+      issueFingerprint: fp,
+      proposalHash,
+      refinementDate: "2026-12-31",
+    },
+    designReview: {
+      token: "tok-46",
+      planner: "claude" as const,
+      reviewer: "grok" as const,
+      proposalHash,
+      issueFingerprint: fp,
+      digest: "",
+    },
+  };
+  job.designReview.digest = designSnapshot(jobDir, job, "grok");
+  writeFileSync(join(jobDir, "job.json"), JSON.stringify(job, null, 2));
+
+  const runNext = () =>
+    spawnSync(process.execPath, ["factory.mts", "next", "--run-included"], {
+      cwd: factoryDir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: factoryDir,
+        PATH: binDir + ":" + process.env.PATH,
+      },
+    });
+
+  // Fails before routing when live issue revision changed.
+  writeFileSync(
+    liveIssueFile,
+    JSON.stringify({ ...liveIssue, body: "Changed body" }),
+  );
+  const stale = runNext();
+  assert.notEqual(stale.status, 0);
+  assert.match(stale.stderr, /Stale or changed issue revision/);
+  assert.equal(existsSync(join(jobDir, "routing.json")), false);
+  assert.equal(existsSync(join(jobDir, "calls.jsonl")), false);
+
+  // Fails before routing when gh fails.
+  writeFileSync(liveIssueFile, JSON.stringify(liveIssue));
+  writeFileSync(join(rootDir, "gh-fail"), "");
+  const ghErr = runNext();
+  assert.notEqual(ghErr.status, 0);
+  assert.equal(existsSync(join(jobDir, "routing.json")), false);
+  rmSync(join(rootDir, "gh-fail"));
+
+  // Succeeds when live issue revision matches; grok is excluded as designReviewer.
+  const ok = runNext();
+  assert.equal(ok.status, 0, ok.stderr);
+  const routing = JSON.parse(
+    readFileSync(join(jobDir, "routing.json"), "utf8"),
+  );
+  assert.equal(routing.selected.provider, "claude");
+  assert.ok(
+    routing.excluded.some((line: string) =>
+      line.includes("grok: Reviewed the design"),
+    ),
+  );
+  assert.equal(existsSync(join(rootDir, "grok-built")), false);
+});

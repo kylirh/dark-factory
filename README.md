@@ -38,11 +38,25 @@ Globs, symbolic links, hard links, unsupported files and incomplete observations
 3. Parking removes the job from the active queue before asking for review. Only an explicit approval of the unchanged design makes it eligible for refill. Review happens outside the queue lock and can overlap another session on the same account. A failed review, changed job or busy lock on return leaves the job parked without approval. Use `./factory.mts unqueue my-job` to return it to preparation before revising and approving again.
 4. Sync can append reviewed jobs until three slots are occupied. It checks the base and checkout, current issue, competing work and existing queue first. A stale base needs a fresh job and review. A promoted job is queued and unscheduled. Running `next --run-included` or explicitly scheduling named jobs remains a separate decision. Ordinary manual jobs keep their existing workflow.
 
+### Autonomous issue refinement
+
+On this Mac a separate LaunchAgent runs `node refine.mts --run-included` daily at **6:10 AM local time**. On a new checkout this is opt-in. Running that command manually consumes the same daily slot. It can request one Claude Sonnet design and one independent Grok 4.7 review using the existing subscription checks. Both providers must be eligible before planning starts. The factory never buys credits. The Grok billing exception and limitations below still apply.
+
+The refiner refreshes the shortlist and looks for one small, testable slice of an open issue authored by the Dark War owner. It skips existing jobs, held issues and previously reserved revisions. It looks at up to 20 shortlisted issues and sends bounded issue data and relevant tracked source excerpts to the two providers with tools disabled. It does not post to GitHub.
+
+A proposal specifies the goal, implementation, acceptance criteria, regression case, exclusions and up to four exact existing TypeScript files, including a colocated test. Only eligible files in `src/client/systems/` and `src/engine/` can be proposed. The reviewer must approve the exact proposal fingerprint. A refusal, malformed response, changed issue, moved base, dirty checkout, conflicting job or full queue prevents publication.
+
+An approved job enters the local queue **unscheduled**. The queue has three active slots for automatic refill. The reviewer cannot build that job. The planner can. Execution still requires a separate `--run-included` decision. Before a build, the factory checks the approval, base and live issue revision again. Title, body, owner, open state or label changes invalidate the revision. Comments are excluded.
+
+Inspect `runs/refinement.json` for the latest decision and `runs/refinements/YYYY-MM-DD/` for its private evidence, proposal, review and usage. The dashboard displays the outcome. Once reserved, the date and issue revision are spent even if a call fails. No automatic retries occur. Only after confirming a prior-day crash left an unfinished reservation can an operator run `node refine.mts release YYYY-MM-DD "reason"`. This records the reason and releases that unfinished reservation without starting work.
+
+To pause only the daily model calls on this Mac, run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.dark-factory.refine.plist`. Use `bootstrap` in place of `bootout` to resume. The separate backlog and dashboard schedules use no model calls.
+
 ### Local refresh
 
 The dashboard shows recorded balances and job totals from local run records, not live account readings. It does not send prompts. Reload the file after a refresh to see the latest snapshot. A merge requires a full commit ID on the sibling Dark War main branch. Applied changes in other repositories need separate verification. Triage uses labels and wording as hints. A broad scope, an older inactive issue or a prior attempt deserves another look. Suggested checklist excerpts are display-only.
 
-On the original Mac, per-user LaunchAgents run sync daily at 6 AM local time and rebuild the dashboard every five minutes. The configurations are under `~/Library/LaunchAgents/local.dark-factory.{backlog,dashboard}.plist`. Other checkouts can schedule the commands above with absolute paths to Node and the scripts. Include Git and gh in PATH. No launch settings or private reports are committed. The scheduler runs in a logged-in user session.
+On the original Mac, per-user LaunchAgents run sync daily at 6 AM local time and rebuild the dashboard every five minutes. The configurations are under `~/Library/LaunchAgents/local.dark-factory.{backlog,refine,dashboard}.plist`. Other checkouts can schedule the commands above with absolute paths to Node and the scripts. Include Git and gh in PATH. No launch settings or private reports are committed. The scheduler runs in a logged-in user session.
 
 A busy sync leaves the queue intact and records `runs/backlog-lock.json`. A later sync clears this diagnostic. The dashboard checks the owner of `runs/.checking`. If a crash leaves a stale or unreadable lock, verify the owner and confirm that no factory process or scheduled run is active before moving the stale file aside. Never remove a live lock. Retry sync after resolving a stale lock or GitHub access failure. The prior snapshot remains available with its original timestamp.
 

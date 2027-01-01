@@ -1,6 +1,6 @@
 /** Read-only issue triage and explicit, independent review of local approvals. */
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
@@ -22,11 +22,15 @@ import {
 } from "./queue.mts";
 import { digest } from "./schedule.mts";
 
-const repo = "kylirh/dark-war";
-const origin = "https://github.com/" + repo;
-const issuePrefix = origin + "/issues/";
-const active = ["queued", "scheduled", "running", "checking"];
-const validId = /^[a-z0-9][a-z0-9-]{0,62}$/;
+export const REPO = "kylirh/dark-war";
+export const OWNER = "kylirh";
+export const ORIGIN = "https://github.com/" + REPO;
+export const ISSUE_PREFIX = ORIGIN + "/issues/";
+export const ACTIVE_STATUSES = ["queued", "scheduled", "running", "checking"];
+export const VALID_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const HEX_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const SHA256_HEX = /^[a-f0-9]{64}$/;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 interface Issue {
   number: number;
@@ -39,14 +43,110 @@ interface Issue {
   state: string;
 }
 
-interface Job {
+export interface LiveIssue {
+  number: number;
+  url: string;
+  title: string;
+  body: string;
+  labels: { name: string }[];
+  state: string;
+  author: { login: string };
+}
+
+export interface Job {
   source: string;
   goal: string;
   base: string;
   issue?: string;
   status: string;
   approval?: Approval;
-  designReview?: { token: string; digest?: string };
+  designReview?: {
+    token: string;
+    digest?: string;
+    planner?: Provider;
+    reviewer?: Provider;
+    proposalHash?: string;
+    issueFingerprint?: string;
+  };
+}
+
+export function fetchLiveIssue(number: number): LiveIssue {
+  if (!Number.isSafeInteger(number) || number < 1)
+    throw Error("Invalid issue number.");
+  const raw = execFileSync(
+    "gh",
+    [
+      "issue",
+      "view",
+      String(number),
+      "-R",
+      REPO,
+      "--json",
+      "number,url,title,body,labels,state,author",
+    ],
+    {
+      encoding: "utf8",
+      timeout: 30000,
+      killSignal: "SIGKILL",
+      maxBuffer: 8_000_000,
+      env: { ...process.env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const data: unknown = JSON.parse(raw);
+  if (!data || typeof data !== "object" || Array.isArray(data))
+    throw Error("Invalid live issue.");
+  const item = data as Record<string, unknown>;
+  const author = item.author as Record<string, unknown> | null | undefined;
+  const labels = item.labels;
+  if (
+    item.number !== number ||
+    item.url !== ISSUE_PREFIX + number ||
+    typeof item.title !== "string" ||
+    !item.title.trim() ||
+    typeof item.body !== "string" ||
+    (item.state !== "OPEN" && item.state !== "CLOSED") ||
+    !Array.isArray(labels) ||
+    !labels.every(
+      (l) =>
+        Boolean(l) &&
+        typeof l === "object" &&
+        typeof (l as { name?: unknown }).name === "string",
+    ) ||
+    !author ||
+    typeof author !== "object" ||
+    typeof author.login !== "string" ||
+    !author.login.trim()
+  )
+    throw Error("Invalid live issue fields.");
+  return {
+    number,
+    url: item.url,
+    title: item.title,
+    body: item.body,
+    labels: (labels as { name: string }[]).map((l) => ({ name: l.name })),
+    state: item.state,
+    author: { login: author.login },
+  };
+}
+
+export function issueFingerprint(issue: LiveIssue): string {
+  const labels = issue.labels
+    .map((l) => l.name)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        number: issue.number,
+        title: issue.title,
+        body: issue.body,
+        state: issue.state,
+        author: issue.author.login,
+        labels,
+      }),
+      "utf8",
+    )
+    .digest("hex");
 }
 
 function read(file: string): string {
@@ -61,7 +161,7 @@ function listIssues(): Issue[] {
         "issue",
         "list",
         "-R",
-        repo,
+        REPO,
         "--state",
         "open",
         "--limit",
@@ -87,7 +187,7 @@ function listIssues(): Issue[] {
       !item ||
       !Number.isSafeInteger(item.number) ||
       item.number < 1 ||
-      item.url !== issuePrefix + item.number ||
+      item.url !== ISSUE_PREFIX + item.number ||
       item.state !== "OPEN" ||
       typeof item.title !== "string" ||
       !item.title.trim() ||
@@ -109,7 +209,8 @@ function listIssues(): Issue[] {
   return [...unique.values()];
 }
 
-function records(root: string) {
+export function records(root: string) {
+  if (!existsSync(root)) return [];
   const history = join(root, "history.jsonl");
   const applied = new Set(
     existsSync(history)
@@ -127,10 +228,10 @@ function records(root: string) {
     if (!existsSync(file)) return [];
     const job: Job = JSON.parse(read(file));
     if (
-      !validId.test(id) ||
+      !VALID_ID.test(id) ||
       typeof job.status !== "string" ||
       !job.status ||
-      (active.includes(job.status) &&
+      (ACTIVE_STATUSES.includes(job.status) &&
         (!Array.isArray(job.approval?.paths) ||
           !job.approval.paths.length ||
           !job.approval.paths.every(isValidScopePattern) ||
@@ -145,20 +246,49 @@ function records(root: string) {
   });
 }
 
+export function isBlockedOrBroadIssue(
+  title: string,
+  body: string,
+  labels: { name: string }[],
+): string {
+  const tags = labels.map((l) => l.name).join(" ");
+  const summary = title + " " + tags;
+  const text = summary + "\n" + body;
+  const broad =
+    /\b(epic|roadmap|overhaul|redesign|rewrite|refactor|migration|multiple|large|umbrella|project)\b/i.test(
+      summary,
+    ) || (body.match(/^\s*[-*] \[ \]/gm)?.length ?? 0) > 2;
+  if (
+    /\b(blocked|blocker|waiting|depends?|dependenc(?:y|ies)|prerequisites?|needs? discussion|on hold|wontfix|duplicate)\b/i.test(
+      tags,
+    ) ||
+    /\b(blocked by|depends? on|waiting (?:for|on)|duplicate of|requires? #\d+|on hold)\b/i.test(
+      text,
+    ) ||
+    /^(?:#+\s*)?(?:blocked|dependencies|prerequisites?)\s*[:\n]\s*(?!none\b|n\/a\b)\S/im.test(
+      text,
+    )
+  )
+    return "Blocked or dependent";
+  if (
+    /\b(play[ -]?test(?:s|ing)?|manual testing|human verification)\b/i.test(
+      text,
+    )
+  )
+    return "Playtest or manual verification";
+  if (broad) return "Broad scope";
+  return "";
+}
+
 function triage(issue: Issue, jobs: ReturnType<typeof records>, now: number) {
   const { number, url, title, body, labels } = issue;
   const tags = labels.map((l) => l.name).join(" ");
   const summary = title + " " + tags;
-  const text = summary + "\n" + body;
   const related = jobs.filter(({ job }) => job.issue === url);
   const small =
     /\b(small|tiny|quick|good first issue|docs?|documentation|typo|tests?|regression|fix|bug)\b/i.test(
       summary,
     );
-  const broad =
-    /\b(epic|roadmap|overhaul|redesign|rewrite|refactor|migration|multiple|large|umbrella|project)\b/i.test(
-      summary,
-    ) || (body.match(/^\s*[-*] \[ \]/gm)?.length ?? 0) > 2;
   const stalled = now - Date.parse(issue.updatedAt) > 90 * 86400000;
   const priority = /\b(p0|critical|urgent)\b/i.test(summary)
     ? 0
@@ -170,30 +300,13 @@ function triage(issue: Issue, jobs: ReturnType<typeof records>, now: number) {
   let reason = "";
   if (related.some((j) => j.attempted))
     reason = "Previously attempted or applied";
-  else if (related.some(({ job }) => active.includes(job.status)))
+  else if (related.some(({ job }) => ACTIVE_STATUSES.includes(job.status)))
     reason = "Active job";
   else if (related.filter(({ job }) => job.status === "parked").length > 1)
     reason = "Duplicate parked jobs";
-  else if (
-    /\b(blocked|blocker|waiting|depends?|dependenc(?:y|ies)|prerequisites?|needs? discussion|on hold|wontfix|duplicate)\b/i.test(
-      tags,
-    ) ||
-    /\b(blocked by|depends? on|waiting (?:for|on)|duplicate of|requires? #\d+|on hold)\b/i.test(
-      text,
-    ) ||
-    /^(?:#+\s*)?(?:blocked|dependencies|prerequisites?)\s*[:\n]\s*(?!none\b|n\/a\b)\S/im.test(
-      text,
-    )
-  )
-    reason = "Blocked or dependent";
-  else if (
-    /\b(play[ -]?test(?:s|ing)?|manual testing|human verification)\b/i.test(
-      text,
-    )
-  )
-    reason = "Playtest or manual verification";
-  else if (broad) reason = "Broad scope";
-  else if (stalled) reason = "Stalled for over 90 days";
+  else reason = isBlockedOrBroadIssue(title, body, labels);
+  if (!reason && stalled) reason = "Stalled for over 90 days";
+  const broad = reason === "Broad scope";
   const milestones: string[] = [];
   if (reason.startsWith("Previously"))
     milestones.push(
@@ -242,7 +355,7 @@ function git(dir: string, ...args: string[]): string {
   }).trimEnd();
 }
 
-function clean(dir: string, base: string): boolean {
+export function clean(dir: string, base: string): boolean {
   return (
     realpathSync(dir) === dir &&
     git(dir, "rev-parse", "--show-toplevel") === dir &&
@@ -257,16 +370,25 @@ function clean(dir: string, base: string): boolean {
   );
 }
 
-function snapshot(dir: string, job: Job, reviewer: Provider): string {
-  const id = basename(dir);
+export function designSnapshot(
+  dir: string,
+  job: Job,
+  reviewer: Provider,
+  id = basename(dir),
+  sibling = resolve(dir, "../../../dark-war"),
+): string {
   const { source, goal, base, issue, approval: a } = job;
-  const sibling = resolve(dir, "../../../dark-war");
+  const hasProvenance =
+    a?.issueFingerprint !== undefined ||
+    a?.proposalHash !== undefined ||
+    a?.designPlanner !== undefined ||
+    a?.refinementDate !== undefined;
   if (
     source !== sibling ||
-    !issue?.startsWith(issuePrefix) ||
-    !/^[1-9]\d*$/.test(issue.slice(issuePrefix.length)) ||
+    !issue?.startsWith(ISSUE_PREFIX) ||
+    !/^[1-9]\d*$/.test(issue.slice(ISSUE_PREFIX.length)) ||
     !goal?.trim() ||
-    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base) ||
+    !HEX_SHA.test(base) ||
     !a ||
     !a.brief?.trim() ||
     !readFileSync(join(dir, "brief.md")).equals(Buffer.from(a.brief)) ||
@@ -289,6 +411,16 @@ function snapshot(dir: string, job: Job, reviewer: Provider): string {
     a.builder === reviewer ||
     !isProvider(reviewer) ||
     a.designReviewer !== reviewer ||
+    (hasProvenance &&
+      (!a.issueFingerprint ||
+        !SHA256_HEX.test(a.issueFingerprint) ||
+        !a.proposalHash ||
+        !SHA256_HEX.test(a.proposalHash) ||
+        !a.designPlanner ||
+        !isProvider(a.designPlanner) ||
+        a.designPlanner === reviewer ||
+        !a.refinementDate ||
+        !ISO_DATE.test(a.refinementDate))) ||
     existsSync(join(dir, "calls.jsonl"))
   )
     throw Error(
@@ -298,33 +430,74 @@ function snapshot(dir: string, job: Job, reviewer: Provider): string {
   return digest({ id, source, issue, goal, base, approval: scope });
 }
 
-function trustedSource(source: string): boolean {
+export function trustedSource(source: string): boolean {
   const url = git(source, "config", "--get-all", "remote.origin.url");
   return (
-    (url === origin || url === origin + ".git") &&
+    (url === ORIGIN || url === ORIGIN + ".git") &&
     git(source, "remote", "get-url", "origin") === url
   );
 }
 
-export function verifyReviewed(dir: string, job: Job): void {
+export function verifyTrustedMain(
+  source: string,
+  expectedBase?: string,
+): string {
+  if (!existsSync(source) || realpathSync(source) !== source)
+    throw Error("Stale or dirty checkout.");
+  if (!trustedSource(source)) throw Error("Stale or dirty checkout.");
+  const head = git(source, "rev-parse", "HEAD");
+  if (
+    !HEX_SHA.test(head) ||
+    (expectedBase !== undefined && head !== expectedBase) ||
+    !clean(source, head) ||
+    git(source, "symbolic-ref", "HEAD") !== "refs/heads/main" ||
+    git(source, "rev-parse", "refs/remotes/origin/main") !== head ||
+    git(source, "ls-remote", "--heads", "origin", "refs/heads/main") !==
+      head + "\trefs/heads/main"
+  )
+    throw Error("Stale or dirty checkout.");
+  return head;
+}
+
+export function verifyReviewed(
+  dir: string,
+  job: Job,
+  loadIssue: (number: number) => LiveIssue = fetchLiveIssue,
+): void {
   const reviewer = job.approval?.designReviewer;
   if (
     !reviewer ||
     !job.designReview?.digest ||
-    job.designReview.digest !== snapshot(dir, job, reviewer)
+    job.designReview.digest !== designSnapshot(dir, job, reviewer)
   )
     throw Error("Missing or changed design approval.");
   const { source, base } = job;
+  verifyTrustedMain(source, base);
+  if (!clean(join(dir, "work"), base)) throw Error("Stale or dirty checkout.");
+  const a = job.approval!;
   if (
-    !trustedSource(source) ||
-    !clean(source, base) ||
-    git(source, "symbolic-ref", "HEAD") !== "refs/heads/main" ||
-    git(source, "rev-parse", "refs/remotes/origin/main") !== base ||
-    !clean(join(dir, "work"), base) ||
-    git(source, "ls-remote", "--heads", "origin", "refs/heads/main") !==
-      base + "\trefs/heads/main"
-  )
-    throw Error("Stale or dirty checkout.");
+    a.issueFingerprint !== undefined ||
+    job.designReview.issueFingerprint !== undefined ||
+    job.designReview.proposalHash !== undefined ||
+    job.designReview.planner !== undefined
+  ) {
+    if (
+      !a.issueFingerprint ||
+      job.designReview.issueFingerprint !== a.issueFingerprint ||
+      job.designReview.proposalHash !== a.proposalHash ||
+      job.designReview.planner !== a.designPlanner ||
+      job.designReview.reviewer !== reviewer
+    )
+      throw Error("Missing or changed design approval.");
+    const number = Number(job.issue!.slice(ISSUE_PREFIX.length));
+    const live = loadIssue(number);
+    if (
+      live.state !== "OPEN" ||
+      live.author.login.toLowerCase() !== OWNER ||
+      issueFingerprint(live) !== a.issueFingerprint
+    )
+      throw Error("Stale or changed issue revision.");
+  }
 }
 
 export async function park(
@@ -333,7 +506,7 @@ export async function park(
   reviewer: Provider,
   review = agent,
 ): Promise<void> {
-  if (!validId.test(id) || !isProvider(reviewer))
+  if (!VALID_ID.test(id) || !isProvider(reviewer))
     throw Error("Expected an ID and reviewer.");
   const dir = join(root, id);
   const file = join(dir, "job.json");
@@ -348,7 +521,7 @@ export async function park(
     if (job.status !== "queued" || !a || a.designReviewer || job.designReview)
       throw Error("Expected a fresh queued job.");
     a.designReviewer = reviewer;
-    hash = snapshot(dir, job, reviewer);
+    hash = designSnapshot(dir, job, reviewer);
     if (realpathSync(job.source) !== job.source || !trustedSource(job.source))
       throw Error("Untrusted Dark War origin.");
     brief = a.brief;
@@ -388,7 +561,7 @@ export async function park(
       job.status !== "parked" ||
       job.designReview?.token !== token ||
       job.designReview.digest ||
-      snapshot(dir, job, reviewer) !== hash
+      designSnapshot(dir, job, reviewer) !== hash
     )
       throw Error("Parked job changed during review.");
     job.designReview.digest = hash;
@@ -425,7 +598,9 @@ export function sync(root: string): void {
           a.age - b.age ||
           a.item.number - b.item.number,
       );
-    const running = jobs.filter(({ job }) => active.includes(job.status));
+    const running = jobs.filter(({ job }) =>
+      ACTIVE_STATUSES.includes(job.status),
+    );
     let queued = Math.max(
       now,
       ...running.map(({ job }) => job.approval!.queued),

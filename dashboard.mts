@@ -121,6 +121,7 @@ export interface DashboardData {
   usage: Record<Provider, ProviderUsage>;
   balances: Record<Provider, ProviderBalance>;
   backlog: BacklogData;
+  refinement: ReturnType<typeof readRefinement>;
 }
 
 const GITHUB_ISSUE =
@@ -327,6 +328,34 @@ function readBacklog(runsDir: string): BacklogData {
       ? data.promoted.map((p) => cleanText(p, 48)).filter(Boolean)
       : [],
     missing: false,
+  };
+}
+
+function readRefinement(root: string) {
+  const row = readJson(join(root, "refinement.json"));
+  if (!row || !isMs(row.updatedAt)) return null;
+  const number =
+    typeof row.number === "number" &&
+    Number.isSafeInteger(row.number) &&
+    row.number > 0
+      ? row.number
+      : null;
+  return {
+    updatedAt: row.updatedAt,
+    state: cleanText(row.state, 24),
+    reason: cleanText(row.reason, 200),
+    jobId: cleanText(row.jobId, 64),
+    planner: isProvider(row.planner) ? row.planner : null,
+    reviewer: isProvider(row.reviewer) ? row.reviewer : null,
+    tokens:
+      typeof row.tokens === "number" &&
+      Number.isSafeInteger(row.tokens) &&
+      row.tokens >= 0
+        ? row.tokens
+        : null,
+    issue: number
+      ? validateIssueUrl("https://github.com/kylirh/dark-war/issues/" + number)
+      : null,
   };
 }
 
@@ -694,6 +723,17 @@ export function collectDashboardData(
     ].includes(j.category),
   );
   counts.attention = attention.length;
+  // A reviewed job can enter the queue after the last issue sync.
+  const backlog = readBacklog(runsDir);
+  const assigned = new Set(
+    jobs
+      .filter((j) => j.category === "queued" || j.category === "active")
+      .map((j) => j.issue?.url)
+      .filter(Boolean),
+  );
+  backlog.next = backlog.next.filter(
+    (item) => !item.url || !assigned.has(item.url.url),
+  );
 
   return {
     generatedAt: now,
@@ -704,7 +744,8 @@ export function collectDashboardData(
     attention,
     usage,
     balances,
-    backlog: readBacklog(runsDir),
+    backlog,
+    refinement: readRefinement(runsDir),
   };
 }
 
@@ -777,6 +818,18 @@ function renderBacklogList(items: BacklogItem[]): string {
 }
 
 export function renderDashboardHtml(data: DashboardData): string {
+  const r = data.refinement;
+  const design = r
+    ? `<section class="card">
+    <h2>Latest issue refinement · ${escapeHtml(fmtTs(r.updatedAt))}</h2>
+    <div class="row-top">
+      <span class="pill ${r.state === "completed" ? "ok" : "warn"}">${escapeHtml(r.state)}</span>
+      ${r.issue ? issueLink(r.issue) : ""}
+      <strong>${escapeHtml(r.jobId)}</strong>
+      <span class="muted">${escapeHtml([r.planner && "Plan by " + r.planner, r.reviewer && "Review by " + r.reviewer, r.tokens !== null && r.tokens.toLocaleString("en-US") + " reported tokens"].filter(Boolean).join(" · "))}</span>
+    </div>
+    <div class="sub">${escapeHtml(r.reason)}</div></section>`
+    : "";
   const lockTone =
     data.lock.state === "live"
       ? "aqua"
@@ -939,6 +992,7 @@ summary{cursor:pointer;color:var(--aqua);font-size:12px}
     .join("")}
 </section>
 
+${design}
 <div class="grid">
   <section class="card"><h2>Active jobs</h2>${activeHtml}</section>
   <section class="card"><h2>Attention (${data.attention.length})</h2>${attentionHtml}</section>
