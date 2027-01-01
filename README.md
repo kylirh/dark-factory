@@ -4,6 +4,8 @@ A local command-line queue for small, reviewable changes to [Dark War](https://g
 
 **No recurring model calls or automatic merging by default.** Scheduled batches can opt in to `--merge-low-risk` for allowlisted low-risk changes. GitHub hosts this code and runs offline tests with fake providers. Jobs, logs and credentials stay off GitHub. A live provider receives the prompt and any context its client reads.
 
+The [public dashboard](https://kylir.com/factory/) and optional iPhone widget show a bounded, read-only report. See [Firebase setup and privacy details](PUBLIC-DASHBOARD.md). Publishing is opt-in and independent of builds.
+
 ## Requirements
 
 - Node.js 24 or newer, Git and npm. No npm install in this repository.

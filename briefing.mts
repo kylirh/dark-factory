@@ -141,11 +141,22 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   const result = briefing(join(import.meta.dirname, "runs"), process.argv[2]);
-  if (result)
+  if (result) {
+    const remainingPercent = await balances();
+    try {
+      const { writeJson } = await import("./lock.mts");
+      writeJson(join(import.meta.dirname, "runs", "public-balances.json"), {
+        at: Date.now(),
+        values: remainingPercent,
+      });
+    } catch {
+      /* A missing dashboard cache cannot block the morning briefing. */
+    }
     console.log(
       JSON.stringify({
         ...JSON.parse(result),
-        remainingPercent: await balances(),
+        remainingPercent,
       }),
     );
+  }
 }
