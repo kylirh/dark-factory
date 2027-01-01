@@ -142,6 +142,8 @@ cat runs/docs-1/report.md
 
 An empty queue exits without calling a provider. Each manual invocation handles one job. Each job uses the base captured at import. Refresh dependent tasks from a new checkout after their prerequisites land.
 
+An explicit `next` or scheduled build can run while you have local edits in Dark War. A reviewed build requires a separate clean clone without remotes at the approved commit. Local main, its tracking ref and GitHub main must still match that commit. The builder never receives a copy of your uncommitted changes. Integration, autonomous selection and backlog refill keep their clean-source requirements. A failed design check records a blocked job before any provider call. Inspect the report and prepare a fresh approval before trying again.
+
 ## One overnight batch on macOS
 
 Choose one to ten fresh, independently approved jobs with exact files. Each gets one builder, with no reviewer, correction or automatic retry. Use `--builder gemini` for Antigravity, `--builder claude` for Claude Code, `--builder grok` for Grok Build or `--builder codex` for Codex. The first job ID identifies the whole batch. The others run in the listed order, even if other jobs are queued.

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -439,10 +440,7 @@ export function trustedSource(source: string): boolean {
   );
 }
 
-export function verifyTrustedMain(
-  source: string,
-  expectedBase?: string,
-): string {
+function verifyPublishedHead(source: string, expectedBase?: string): string {
   if (!existsSync(source) || realpathSync(source) !== source)
     throw Error("Stale or dirty checkout.");
   if (!trustedSource(source)) throw Error("Stale or dirty checkout.");
@@ -450,7 +448,7 @@ export function verifyTrustedMain(
   if (
     !HEX_SHA.test(head) ||
     (expectedBase !== undefined && head !== expectedBase) ||
-    !clean(source, head) ||
+    git(source, "rev-parse", "--show-toplevel") !== source ||
     git(source, "symbolic-ref", "HEAD") !== "refs/heads/main" ||
     git(source, "rev-parse", "refs/remotes/origin/main") !== head ||
     git(source, "ls-remote", "--heads", "origin", "refs/heads/main") !==
@@ -460,7 +458,46 @@ export function verifyTrustedMain(
   return head;
 }
 
+export function verifyTrustedMain(
+  source: string,
+  expectedBase?: string,
+): string {
+  const head = verifyPublishedHead(source, expectedBase);
+  if (!clean(source, head)) throw Error("Stale or dirty checkout.");
+  return head;
+}
+
+/** Explicit queue builds run in a clean, remote-free clone of the published commit.
+ * Only integration, refill and unattended selection need an idle source working tree. */
+export function verifyQueuedBuild(dir: string, job: Job): void {
+  verifyDesign(dir, job);
+  verifyPublishedHead(job.source, job.base);
+  const work = join(dir, "work");
+  if (
+    !clean(work, job.base) ||
+    !lstatSync(join(work, ".git")).isDirectory() ||
+    git(work, "rev-parse", "--absolute-git-dir") !== join(work, ".git") ||
+    git(work, "symbolic-ref", "HEAD") !==
+      "refs/heads/factory/" + basename(dir) ||
+    git(work, "remote") ||
+    existsSync(join(work, ".git", "objects", "info", "alternates"))
+  )
+    throw Error("Expected a clean, isolated job clone at the approved base.");
+}
+
 export function verifyReviewed(
+  dir: string,
+  job: Job,
+  loadIssue: (number: number) => LiveIssue = fetchLiveIssue,
+  continuation = false,
+): void {
+  verifyDesign(dir, job, loadIssue, continuation);
+  verifyTrustedMain(job.source, job.base);
+  if (!continuation && !clean(join(dir, "work"), job.base))
+    throw Error("Stale or dirty checkout.");
+}
+
+function verifyDesign(
   dir: string,
   job: Job,
   loadIssue: (number: number) => LiveIssue = fetchLiveIssue,
@@ -474,10 +511,7 @@ export function verifyReviewed(
       designSnapshot(dir, job, reviewer, undefined, undefined, continuation)
   )
     throw Error("Missing or changed design approval.");
-  const { source, base } = job;
-  verifyTrustedMain(source, base);
-  if (!continuation && !clean(join(dir, "work"), base))
-    throw Error("Stale or dirty checkout.");
+
   const a = job.approval!;
   if (
     a.issueFingerprint !== undefined ||

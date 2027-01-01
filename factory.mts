@@ -17,7 +17,7 @@ import {
 } from "./routing.mts";
 import { overnight } from "./schedule.mts";
 import { acquire, writeJson } from "./lock.mts";
-import { verifyReviewed } from "./backlog.mts";
+import { verifyQueuedBuild } from "./backlog.mts";
 import { agent } from "./agents.mts";
 import { captureScreenshot } from "./screenshot.mts";
 import { createHash } from "node:crypto";
@@ -461,8 +461,22 @@ export async function runVerified(
         );
     };
     if (queued) {
-      if (job.designReview !== undefined || job.approval?.designReviewer)
-        verifyReviewed(dir, job);
+      if (job.designReview !== undefined || job.approval?.designReviewer) {
+        if (!["queued", "running"].includes(job.status))
+          throw Error("Expected queued or scheduled build.");
+        save("running");
+        try {
+          verifyQueuedBuild(dir, job);
+        } catch (error) {
+          job.blockedDesign = job.designReview?.digest;
+          save("blocked");
+          writeFileSync(
+            join(dir, "report.md"),
+            "# Blocked before provider launch — " + String(error) + "\n",
+          );
+          throw error;
+        }
+      }
       await executeJob(
         dir,
         job.approval,

@@ -1675,6 +1675,19 @@ echo '{"result":"ok","usage":{"input_tokens":10,"output_tokens":5}}'`,
   assert.equal(existsSync(join(jobDir, "routing.json")), false);
   assert.equal(existsSync(join(jobDir, "calls.jsonl")), false);
 
+  const resetAfterBlock = () => {
+    const blocked = JSON.parse(readFileSync(join(jobDir, "job.json"), "utf8"));
+    assert.equal(blocked.status, "blocked");
+    assert.equal(blocked.blockedDesign, job.designReview.digest);
+    assert.equal(existsSync(join(jobDir, "calls.jsonl")), false);
+    assert.match(
+      readFileSync(join(jobDir, "report.md"), "utf8"),
+      /Blocked before provider launch/,
+    );
+    // Each case starts with its own fresh fixture approval.
+    writeFileSync(join(jobDir, "job.json"), JSON.stringify(job, null, 2));
+  };
+  resetAfterBlock();
   // Fails before routing when gh fails.
   writeFileSync(liveIssueFile, JSON.stringify(liveIssue));
   writeFileSync(join(rootDir, "gh-fail"), "");
@@ -1683,6 +1696,25 @@ echo '{"result":"ok","usage":{"input_tokens":10,"output_tokens":5}}'`,
   assert.equal(existsSync(join(jobDir, "routing.json")), false);
   rmSync(join(rootDir, "gh-fail"));
 
+  resetAfterBlock();
+  writeFileSync(join(workDir, "unexpected.txt"), "dirty clone");
+  assert.match(runNext().stderr, /clean, isolated job clone/);
+  rmSync(join(workDir, "unexpected.txt"));
+  resetAfterBlock();
+  git(workDir, "remote", "add", "origin", source);
+  assert.match(runNext().stderr, /clean, isolated job clone/);
+  git(workDir, "remote", "remove", "origin");
+  resetAfterBlock();
+  git(source, "update-ref", "-d", "refs/remotes/origin/main");
+  assert.notEqual(runNext().status, 0);
+  git(source, "update-ref", "refs/remotes/origin/main", base);
+  resetAfterBlock();
+  // A dirty main can supply immutable commits. Neither staged nor local
+  // changes may enter the reviewed job or be overwritten by the builder.
+  writeFileSync(join(source, "src/engine/occlusion.ts"), "user edit");
+  git(source, "add", "src/engine/occlusion.ts");
+  writeFileSync(join(source, "untracked"), "local file");
+  const prior = git(source, "status", "--porcelain");
   // Succeeds when live issue revision matches; grok is excluded as designReviewer.
   const ok = runNext();
   assert.equal(ok.status, 0, ok.stderr);
@@ -1695,5 +1727,11 @@ echo '{"result":"ok","usage":{"input_tokens":10,"output_tokens":5}}'`,
       line.includes("grok: Reviewed the design"),
     ),
   );
+  assert.equal(git(source, "status", "--porcelain"), prior);
+  assert.equal(
+    readFileSync(join(source, "src/engine/occlusion.ts"), "utf8"),
+    "user edit",
+  );
+  assert.equal(existsSync(join(workDir, "untracked")), false);
   assert.equal(existsSync(join(rootDir, "grok-built")), false);
 });
