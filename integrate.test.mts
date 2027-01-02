@@ -97,6 +97,18 @@ async function createFixture(t: TestContext): Promise<Fixture> {
     copyFileSync(join(import.meta.dirname, file), join(factoryDir, file));
   }
 
+  // Substitute only the publishing boundary for the offline bare remote.
+  writeFileSync(
+    join(factoryDir, "delivery.mts"),
+    `
+  import {execFileSync} from 'node:child_process';
+  export const issueNumber=()=>123;
+  export function publish(dir,cwd,base,head){
+    execFileSync("git",["push","origin","HEAD:main"],{cwd})
+    execFileSync("git",["merge","--ff-only",head],{cwd:${JSON.stringify(source)}})
+    return {commit:head,url:"https://github.com/kylirh/dark-war/pull/1"}
+  }`,
+  );
   const setNpmScript = (body: string): void => {
     const npmBin = join(binDir, "npm");
     writeFileSync(npmBin, `#!/bin/sh\n${body}\n`, { mode: 0o755 });

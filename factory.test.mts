@@ -43,6 +43,7 @@ const FACTORY_FILES = [
   "agents.mts",
   "progress.mts",
   "factory.mts",
+  "receipts.mts",
   "queue.mts",
   "screenshot.mts",
   "schedule.mts",
@@ -1063,10 +1064,12 @@ test("resilient schedule handles exclusions, per-provider rollover, isolated ver
   const integrateLog = join(dir, "integrate-calls.log");
   writeFileSync(
     join(dir, "integrate.mts"),
-    `import { appendFileSync } from "node:fs";
-import { basename } from "node:path";
+    `import { appendFileSync, existsSync } from "node:fs";
+import { basename, join } from "node:path";
 export function integrate(folder: string): string {
   const id = basename(folder);
+  if (id === "mlr" && !existsSync(join(folder, "../mlr-unk/calls.jsonl")))
+    throw Error("Delivery started before the last builder ran");
   appendFileSync(${JSON.stringify(integrateLog)}, id + "\\n");
   return "integrated " + id;
 }

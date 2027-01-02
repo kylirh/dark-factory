@@ -38,7 +38,7 @@ import { resolve, join } from "node:path";
 const root = join(import.meta.dirname, "runs");
 const [command, operand, ...args] = process.argv.slice(2);
 const usage =
-  "factory doctor | plan | explain ID | issue ID REPO NUMBER SCOPE | approve ID PATH... [--builder auto|codex|claude|gemini|grok] [--model ID] [--strategy economy|balanced|quality] [--reviewer codex|claude|gemini|grok] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ...] [--resilient] [--exclude=PROVIDER[,...]] [--tokens=N] [--merge-low-risk] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini|grok [--run-included]";
+  "factory doctor | plan | explain ID | issue ID REPO NUMBER SCOPE | approve ID PATH... [--complete-issue NUMBER] [--builder auto|codex|claude|gemini|grok] [--model ID] [--strategy economy|balanced|quality] [--reviewer codex|claude|gemini|grok] [--fix] [--screenshot] | schedule ID YYYY-MM-DDTHH:mm [ID ...] [--resilient] [--exclude=PROVIDER[,...]] [--tokens=N] [--merge-low-risk] --run-included | cancel ID | unqueue ID | next [--run-included] | new ID REPO SHA GOAL | status | brief ID | check ID [--skip-install] | screenshot ID | review ID | apply ID [REPO] | agent ID codex|claude|gemini|grok [--run-included]";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -158,6 +158,11 @@ async function main(): Promise<void> {
       throw Error(usage);
     const sourcePath = resolve(source);
     mkdirSync(root, { recursive: true });
+    if (
+      existsSync(join(root, "history.jsonl")) &&
+      (await import("./receipts.mts")).receipts(root).some((r) => r.id === id)
+    )
+      throw Error("Already delivered. Choose a new job ID.");
     mkdirSync(dir);
     execFileSync("git", [
       "clone",
@@ -319,6 +324,13 @@ async function main(): Promise<void> {
       if (job.status !== "prepared")
         throw Error("Only prepared jobs can be queued.");
       job.approval = approve(brief, args);
+      if (
+        job.approval.completeIssue &&
+        job.issue !==
+          "https://github.com/kylirh/dark-war/issues/" +
+            job.approval.completeIssue
+      )
+        throw Error("Completion must match the imported issue.");
       save("queued");
       console.log(id, job.status);
       return;

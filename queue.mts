@@ -40,6 +40,7 @@ export function issue(
 }
 
 export interface Approval {
+  completeIssue?: number;
   brief: string;
   paths: string[];
   queued: number;
@@ -98,12 +99,17 @@ export function approve(brief: string, args: string[]): Approval {
   let strategy: Strategy = "balanced",
     model: string | undefined;
   let reviewer: Provider | undefined;
+  let completeIssue: number | undefined;
   let fix = false;
   let screenshot = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--fix") fix = true;
-    else if (a === "--screenshot") screenshot = true;
+    else if (a === "--complete-issue") {
+      completeIssue = Number(args[++i]);
+      if (!Number.isSafeInteger(completeIssue) || completeIssue < 1)
+        throw Error("Expected a positive issue number.");
+    } else if (a === "--screenshot") screenshot = true;
     else if (a === "--claude-builder") builder = "claude";
     else if (a === "--gemini-builder") builder = "gemini";
     else if (a === "--review") reviewer = "claude";
@@ -150,6 +156,7 @@ export function approve(brief: string, args: string[]): Approval {
     queued: Date.now(),
     fix,
     review: Boolean(reviewer),
+    ...(completeIssue ? { completeIssue } : {}),
     ...(screenshot ? { screenshot } : {}),
   };
 }

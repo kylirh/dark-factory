@@ -18,6 +18,7 @@ import { pathToFileURL } from "node:url";
 import { agent, outcomes, type Provider } from "./agents.mts";
 import { verifyReviewed, trustedSource } from "./backlog.mts";
 import { runVerified, snapshot } from "./factory.mts";
+import { retire } from "./retire.mts";
 import { integrate } from "./integrate.mts";
 import { acquire, writeJson } from "./lock.mts";
 import { pending, VerificationError } from "./queue.mts";
@@ -219,6 +220,14 @@ export function confirm(dir: string, j: Journal, origin = trustedSource) {
   writeFileSync(join(dir, "integration-result.txt"), result + "\n");
   record(dir, { applied: true, commit: sha });
   update(dir, j, "integrated", result);
+  if (existsSync(join(dir, "merged.json"))) {
+    try {
+      retire(dir);
+    } catch (e) {
+      return result + " Cleanup held: " + String(e);
+    }
+    return result;
+  }
   try {
     const cwd = join(dir, "work");
     const refs = git(

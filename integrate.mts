@@ -1,5 +1,6 @@
 /** Safe, bounded integration of verified low-risk factory jobs onto Dark War main. */
 import { SENSITIVE_PATH, type Approval } from "./queue.mts";
+import { publish, issueNumber } from "./delivery.mts";
 import { record } from "./routing.mts";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -33,6 +34,8 @@ const ALLOWED_EXACT_FILES = new Set([
   "tools/asset-compiler.test.mjs",
   "src/client/systems/input.ts",
   "src/client/systems/ui.ts",
+  "src/client/systems/world-callout-manager.ts",
+  "src/client/systems/alert-queue.ts",
   "src/client/systems/decision-summary.ts",
   "src/client/systems/first-play-hints.ts",
   "src/engine/utils/critical-health.ts",
@@ -40,6 +43,7 @@ const ALLOWED_EXACT_FILES = new Set([
 ]);
 
 interface JobRecord {
+  issue?: string;
   status?: unknown;
   base?: unknown;
   tree?: unknown;
@@ -215,7 +219,7 @@ function cleanupWorktree(
   }
 }
 
-export function integrate(dir: string): string {
+export function integrate(dir: string, completeIssue?: number): string {
   if (typeof dir !== "string" || !dir.trim()) {
     return "Review hold: invalid job directory.";
   }
@@ -859,68 +863,31 @@ export function integrate(dir: string): string {
         return finish("Review hold: local or origin main moved before push.");
       }
 
+      const issue = issueNumber(job.issue);
+      const close = completeIssue ?? job.approval?.completeIssue;
+      if (close !== undefined && close !== issue)
+        return finish("Review hold: issue approval mismatch.");
+      const result = publish(
+        jobDir,
+        tempWorktree,
+        expectedMain,
+        commit,
+        candidateTree,
+        issue,
+        close === issue,
+      );
+      const merged = result.commit;
       if (existsSync(join(jobDir, "auto.json")))
         writeFileSync(
           join(jobDir, "integration-intent.json"),
-          JSON.stringify({ commit, base: expectedMain }),
+          JSON.stringify({ commit: merged, base: expectedMain }),
           { flag: "wx", mode: 0o600 },
         );
-      const pushed = runGit(tempWorktree, [
-        "push",
-        "origin",
-        "HEAD:refs/heads/main",
-      ]);
-      if (!pushed.ok) {
-        return finish("Review hold: push to origin/main failed.");
-      }
-
-      cleanTemp();
-
-      let fastForwarded = false;
-      const branchAfterPush = runGit(trustedSource, [
-        "symbolic-ref",
-        "-q",
-        "HEAD",
-      ]);
-      const localAfterPush = runGit(trustedSource, [
-        "rev-parse",
-        "--verify",
-        "refs/heads/main^{commit}",
-      ]);
-      const statusAfterPush = runGit(trustedSource, [
-        "status",
-        "--porcelain",
-        "-unormal",
-      ]);
-      if (
-        !hasInProgressOperation(trustedSource) &&
-        branchAfterPush.ok &&
-        branchAfterPush.stdout.trim() === "refs/heads/main" &&
-        localAfterPush.ok &&
-        localAfterPush.stdout.trim() === expectedMain &&
-        statusAfterPush.ok &&
-        statusAfterPush.stdout.trim() === ""
-      ) {
-        fastForwarded = runGit(trustedSource, [
-          "merge",
-          "--quiet",
-          "--ff-only",
-          commit,
-        ]).ok;
-      }
-
-      try {
-        if (!existsSync(join(jobDir, "auto.json")))
-          record(jobDir, { applied: true, commit });
-      } catch {
-        // Never throw after a completed push.
-      }
-
+      else record(jobDir, { applied: true, commit: merged });
       const mode = reuseChecks ? "reused checks" : "reran checks";
-      const localNote = fastForwarded
-        ? "fast-forwarded local main"
-        : "local fast-forward skipped";
-      return finish(`Integrated ${id} (${commit}, ${mode}, ${localNote}).`);
+      return finish(
+        `Integrated ${id} (${merged}, ${mode}, fast-forwarded local main). ${result.url}`,
+      );
     } finally {
       cleanTemp();
     }
