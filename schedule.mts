@@ -379,6 +379,7 @@ export async function overnight(
     exclude.map((provider) => provider + ": Excluded for this batch"),
   );
   const reviewNeeds: string[] = [];
+  const deliver: { folder: string; key: string; line: number }[] = [];
   let total = 0,
     stop = cancel
       ? "Cancelled"
@@ -571,39 +572,22 @@ export async function overnight(
         stop = "Usage unavailable. No further jobs.";
       if (!stop && !resilient && total >= tokenLimit)
         stop = limitLabel + " token threshold reached.";
-      let integrationResult: string | undefined;
-      if (
+      // Keep main fixed until every reviewed builder has checked its base.
+      const eligible = Boolean(
         mergeLowRisk &&
-        !stop &&
-        !jobError &&
-        result === "ready-for-inspection" &&
-        usageInfo &&
-        !usageInfo.unknown
-      ) {
-        try {
-          const { integrate } = (await import("./integrate.mts")) as {
-            integrate: (dir: string) => string;
-          };
-          integrationResult =
-            oneLine(integrate(folder)) ||
-            "review hold: empty integration result";
-        } catch (e) {
-          integrationResult =
-            "review hold: integration failed (" + oneLine(e) + ")";
-        }
-        writeFileSync(
-          join(folder, "integration-result.txt"),
-          integrationResult + "\n",
-        );
-      }
+          !stop &&
+          !jobError &&
+          result === "ready-for-inspection" &&
+          usageInfo &&
+          !usageInfo.unknown,
+      );
+      if (eligible) deliver.push({ folder, key, line: notes.length });
       const elapsed = Math.round((Date.now() - start) / 1000);
       const suffix = jobError
         ? " · " + oneLine(jobError)
-        : integrationResult
-          ? " · " + integrationResult
-          : result === "review-required"
-            ? " · needs review"
-            : "";
+        : result === "review-required"
+          ? " · needs review"
+          : "";
       notes.push(
         choice
           ? `- [${key}](../${key}/report.md) · ${choice.provider} ${choice.model} · ${result} · ${tokenText} tokens · ${elapsed}s${suffix}`
@@ -615,11 +599,9 @@ export async function overnight(
         reviewNeeds.push(
           `${key}: ${result}${jobError ? " (" + oneLine(jobError) + ")" : ""}`,
         );
-      else if (result === "ready-for-inspection")
+      else if (result === "ready-for-inspection" && !eligible)
         reviewNeeds.push(
-          integrationResult
-            ? `${key}: ${integrationResult}`
-            : `${key}: ready-for-inspection (inspect diff before apply)`,
+          key + ": ready-for-inspection (inspect diff before apply)",
         );
       publish();
     }
@@ -655,7 +637,62 @@ export async function overnight(
         notes.push("- " + key + " skipped");
       }
     }
+    const merged: string[] = [];
+    for (const { folder, key, line } of deliver) {
+      let result: string;
+      try {
+        const { integrate } = await import("./integrate.mts");
+        result =
+          oneLine(integrate(folder)) || "Review hold: empty integration result";
+      } catch (e) {
+        result = "Review hold: integration failed (" + oneLine(e) + ")";
+      }
+      writeFileSync(join(folder, "integration-result.txt"), result + "\n");
+      notes[line] += " · " + result;
+      if (
+        result.startsWith("Integrated ") &&
+        existsSync(join(folder, "merged.json"))
+      ) {
+        const { url } = JSON.parse(
+          readFileSync(join(folder, "merged.json"), "utf8"),
+        );
+        notes[line] = notes[line].replace("../" + key + "/report.md", url);
+        merged.push(folder);
+      } else reviewNeeds.push(key + ": " + result);
+      publish();
+    }
     publish();
+    // Preserve mixed batch reports beside remaining work.
+    if (merged.includes(dir)) {
+      const keep = jobs.find(
+        (j) => !merged.includes(j.folder) && existsSync(j.file),
+      );
+      if (keep) {
+        for (const name of ["batch.json", "morning.md"])
+          writeFileSync(
+            join(keep.folder, name),
+            readFileSync(join(dir, name)),
+            { flag: "wx" },
+          );
+        for (const j of jobs)
+          if (!merged.includes(j.folder) && existsSync(j.file)) {
+            const state = JSON.parse(readFileSync(j.file, "utf8"));
+            if (state.batch === id)
+              writeFileSync(
+                j.file,
+                JSON.stringify({ ...state, batch: keep.key }, null, 2),
+              );
+          }
+      }
+    }
+    for (const folder of merged) {
+      try {
+        const { retire } = await import("./retire.mts");
+        retire(folder);
+      } catch (e) {
+        console.error("Cleanup held", folder, String(e));
+      }
+    }
   }
   if (stop && !cancel) throw Error(stop);
 }

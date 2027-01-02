@@ -7,6 +7,7 @@ import {
   writeFileSync,
   renameSync,
 } from "node:fs";
+import { receipts } from "./receipts.mts";
 import { balances } from "./quota.mts";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -75,6 +76,28 @@ export function briefing(root: string, ack?: string): string {
       ...(integration ? { integration } : {}),
       report: report ? join(dir, "report.md") : undefined,
       batch,
+    });
+  }
+  for (const r of receipts(root)) {
+    const starts = r.starts.filter(
+      (start) => start > since && start <= Date.now(),
+    );
+    if (!starts.length) continue;
+    through = Math.max(through, ...starts);
+    jobs.push({
+      id: r.id,
+      issue: r.issue,
+      status: "integrated",
+      goal: r.goal,
+      routing: { provider: r.provider, model: r.model },
+      rationale: r.rationale,
+      usage: r.usage.filter((line) =>
+        starts.some((n) => line.split(" ").includes(String(n))),
+      ),
+      result: "Verified PR merge",
+      integration:
+        "Integrated " + r.id + " (" + r.commit + ", confirmed on origin/main).",
+      report: r.url,
     });
   }
   if (!jobs.length) return "";

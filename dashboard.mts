@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /** Read-only static dark factory cockpit. No server, script, network, lock, or data edits. */
+import { receipts } from "./receipts.mts";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -685,6 +686,43 @@ export function collectDashboardData(
     });
   }
 
+  for (const r of receipts(runsDir)) {
+    const ok = verifyCommit(r.commit, trustedRepo);
+    let tokens = 0,
+      unknown = false;
+    for (const line of r.usage) {
+      const m = USAGE_LINE.exec(line);
+      if (!m || !isProvider(m[1])) {
+        unknown = true;
+        continue;
+      }
+      const row = usage[m[1]];
+      row.calls++;
+      const n = Number(m[3].replaceAll(",", ""));
+      if (Number.isFinite(n)) {
+        row.tokens += n;
+        tokens += n;
+      } else {
+        row.unknown = true;
+        unknown = true;
+      }
+    }
+    jobs.push({
+      id: r.id,
+      status: "integrated",
+      category: ok ? "verified-merged" : "unverified-merge",
+      issue: validateIssueUrl(r.issue),
+      provider: cleanText(r.provider, 24) || null,
+      model: cleanText(r.model, 48) || null,
+      tokens,
+      usageUnknown: unknown,
+      hasCalls: r.starts.length > 0,
+      verifiedSha: ok ? r.commit : null,
+      updatedAt: r.at,
+      progress: null,
+      flags: ok ? [] : ["commit not on main"],
+    });
+  }
   jobs.sort(
     (a, b) =>
       (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id.localeCompare(b.id),
